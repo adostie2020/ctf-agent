@@ -28,7 +28,7 @@ Security: the operator console must **not** be reachable by opponents — `/` de
 
 Commands (run from `web/`): `npm install`, `npm run dev` (http://localhost:3000), `npm run build`, `npm run lint`. No test runner yet.
 
-> **Env note:** in this WSL setup bare `node` is not on `PATH` — use the Windows `npm`/`npx` shims. The dev server (Windows Node) is reachable from WSL via the Windows LAN IP, not `localhost`.
+> **Env note:** in this WSL setup bare `node` is not on `PATH` — use the Windows `npm`/`npx` shims. The dev server (Windows Node) is reachable at `http://localhost:3000` from the Windows browser.
 
 ## Amnesia Labs plugins (`amnesia-labs-plugins/`)
 
