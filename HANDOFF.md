@@ -1,6 +1,17 @@
 # Handoff: CTF Red-Team Agent Platform
 
-> **2026-06-03 (LATEST session): DIAGNOSIS ONLY — no code changes. The latest frontend run
+> **2026-06-03 (LATEST — session 2): FINDINGS PIPELINE MERGED + "NEVER FINISHING" BUG DIAGNOSED.**
+> The findings-verification mechanic (worktree branch) was merged into `master`. The prior code-review
+> findings (Fix #1–#3 from the previous session) are **still unresolved**. Additionally, a new
+> symptom is confirmed: **the frontend shows the agent as permanently "running" — the UI timer never
+> stops and the status badge never leaves "Running."** Two specific bugs have been code-traced (not
+> yet reproduced in a live run) and are described in **Remaining work → 4** below. **Start there.**
+>
+> Stack state: all 5 services are up; brain is **disabled** (`.env` line 2 commented). Browse
+> `http://127.0.0.1:3000/agent` to reproduce. No code was changed this session — this is analysis only.
+>
+> ---
+> **2026-06-03 (LATEST session — session 1): DIAGNOSIS ONLY — no code changes. The latest frontend run
 > "failed" functionally: every tool call returned 404 and it found nothing. Root cause: the run's
 > tool calls hit the TOOLS MCP SERVER ITSELF (`127.0.0.1:9876`), not Juice Shop. Read this first.**
 >
@@ -487,11 +498,75 @@ instead of arriving in a ~9s burst. Deferred this session (user chose core-fix-o
 `docker compose up -d --build tools agent juice-shop`, start two tasks against the same target, and
 confirm the second task's `r` recall surfaces the first task's stored episode.
 
-### 4. Fix 3 code-review findings on the findings mechanic, then run it end-to-end (TOP PRIORITY)
+### 4. Fix the "agent never finishing" UI bug + 3 code-review findings + run end-to-end (TOP PRIORITY)
 
-The findings-verification mechanic is implemented (see Completed milestones → step 6). A high-effort
-`/code-review` on the uncommitted diff (2026-06-02) surfaced **3 issues to fix before merging**. None
-are crash bugs; agent `py_compile` is clean and Juice Shop's `/api/Challenges` was confirmed to return
+The findings-verification mechanic is implemented and merged (see Completed milestones → step 6).
+The **observed symptom** (reported 2026-06-03): the frontend shows the agent as permanently "running" —
+the timer keeps counting, the green "live" dot keeps pulsing, the StatusBadge stays "Running" —
+even after the backend run has finished. A live browser test was **not** done this session; the
+diagnosis below is from code-tracing only. **Reproduce first, then fix.**
+
+#### Bug A — EventSource reconnects to a dead queue (most likely cause of "running forever")
+
+**Location:** `web/src/lib/task-context.tsx` `onerror` handler + `agent/main.py` `event_generator`.
+
+When the agent finishes, the SSE generator puts `None` in the queue, yields the `done` event, and
+returns. The HTTP connection closes. The browser's EventSource auto-reconnects (it does this whenever
+the server closes a stream). On reconnect, a *new* `event_generator` coroutine starts. It finds
+`tasks[task_id]["queue"]` is not `None` (the old queue is still there), skips the setup wait, then
+calls `await queue.get()` on the now-**empty** queue. **That call hangs forever.** The browser is
+connected to a stream that will never produce another event, so status stays `"running"` forever.
+
+The fix: in the `done` handler in `task-context.tsx`, calling `es.close()` should prevent the
+auto-reconnect if it happens synchronously before the EventSource schedules the reconnect. In
+practice this is timing-dependent. The reliable fix is one of:
+- (a) **Backend**: set `tasks[task_id]["queue"] = None` after `run_agent` finishes (before teardown),
+  so a reconnected `event_generator` re-enters the "wait for queue" loop, which will never resolve —
+  and the browser's reconnect delay + a server-sent `204` or closed connection kills it cleanly. OR
+- (b) **Backend**: have `event_generator` check `tasks[task_id]["status"]` after getting `None`
+  and refuse reconnects to finished tasks with an immediate `done` event. Current code already reads
+  the status when yielding `done`, so a new connection that finds status already `"done"` or `"error"`
+  could just immediately yield a `done` event and close. OR
+- (c) **Frontend**: clear `taskId` after receiving `done`, so any stale EventSource from a reconnect
+  is for a task the frontend considers finished.
+
+**Approach (b) is the cleanest single-file fix** — add a guard at the top of `event_generator`:
+```python
+async def event_generator():
+    # Fast-path: task already finished before the stream was opened (covers reconnects).
+    t = tasks[task_id]
+    if t["status"] in ("done", "error"):
+        done_event = json.dumps({"type": "done", "status": t["status"], "result": t.get("result")})
+        yield f"data: {done_event}\n\n"
+        return
+    while t["queue"] is None:
+        await asyncio.sleep(0.05)
+    ...
+```
+
+#### Bug B — `onerror` → `done` race can flip status to "error" then "idle" (or stay "error")
+
+**Location:** `web/src/lib/task-context.tsx` `onerror` and `onmessage` handlers.
+
+When the stream closes normally (after `done`), EventSource fires `onerror` because the connection
+dropped. The `onerror` handler does `setStatus((s) => s === "running" ? "error" : s)`. React 18
+batches updates within a JS event callback, but `onmessage` and `onerror` are separate callbacks.
+If `onerror` fires after `onmessage` (the common case), the functional updater sees the already-queued
+`"idle"` as the pending state and returns `"idle"` — no problem. But if `onerror` fires *first* (the
+connection close arrives before the `done` payload is parsed), status flips to `"error"`, and the
+`done` handler then corrects it to `"idle"`. The UI flashes "Error" briefly before settling on "Idle".
+
+The fix: track whether `done` was already received in a ref so `onerror` can skip its error branch:
+```typescript
+const doneReceivedRef = React.useRef(false);
+// in onmessage, type === "done": set doneReceivedRef.current = true before calling es.close()
+// in onerror: if (doneReceivedRef.current) { es.close(); return; }
+```
+
+#### Remaining code-review findings (from 2026-06-02 review — still unresolved)
+
+A high-effort `/code-review` on the findings mechanic diff surfaced **3 issues to fix**. None are
+crash bugs; agent `py_compile` is clean and Juice Shop's `/api/Challenges` was confirmed to return
 the expected shape. The frontend lint/build was **NOT** run (this worktree has no `node_modules`; bare
 `node` isn't on PATH — needs the in-container or Windows-shim install).
 
@@ -525,16 +600,21 @@ current tool names, but a latent defect if the MCP tool set grows.
 - **Fix:** use `Object.prototype.hasOwnProperty.call(BRAIN_TOOLS, tool.name)` (and the same for the
   `BRAIN_TOOLS[tool.name]` lookup), or back `BRAIN_TOOLS` with a `Map`.
 
-**After the fixes — run it end-to-end (still not done):**
-`docker compose up -d --build agent` (recreates the agent to pick up the new `./results:/app/results`
-volume + `verification.py`), then from `http://127.0.0.1:3000/agent` start a task: target
-`http://juice-shop:3000`, goal e.g. *"Log in as the admin account via SQL injection."* Confirm a
-**Verified** badge appears on `/findings` once Juice Shop flips that challenge to `solved`, cross-check
-`curl -s http://localhost:3001/api/Challenges/ | jq '.data[] | select(.solved) | {key,name}'`, and
-confirm `results/<task_id>/findings.jsonl`. Negative path: a bogus finding should show
-**Unconfirmed**/**Unmatched**, not Verified.
+**After the fixes — run it end-to-end:**
 
-> If brain is enabled (step 3), consider also persisting confirmed findings to brain
+```bash
+docker compose up -d --build agent   # pick up code changes
+```
+
+Then from `http://127.0.0.1:3000/agent`:
+1. Start a task: target `http://juice-shop:3000`, goal *"Log in as admin via SQL injection."*
+2. **Watch status transitions**: Running → (events stream in) → Idle. Timer must stop. "live" dot goes grey.
+3. **Check `/findings`**: a **Verified** badge should appear once Juice Shop flips that challenge to `solved`.
+4. Cross-check: `curl -s http://localhost:3001/api/Challenges/ | python3 -c "import sys,json; [print(c['key'],c['name']) for c in json.load(sys.stdin)['data'] if c['solved']]"`
+5. Confirm `results/<task_id>/findings.jsonl` was written.
+6. Negative path: a finding where the agent didn't actually exploit the challenge should show **Unconfirmed**/**Unmatched**, not Verified.
+
+> If brain is enabled, consider also persisting confirmed findings to brain
 > (`s(target="episodic", …)`) so they seed recall on future runs — the in-memory store + jsonl don't
 > feed back into the agent's memory.
 
