@@ -140,7 +140,15 @@ async def stream_task(task_id: str) -> StreamingResponse:
                 break
             yield item
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 async def _get_brain_token() -> str | None:
