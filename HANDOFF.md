@@ -1,6 +1,14 @@
 # Handoff: CTF Red-Team Agent Platform
 
-> **2026-06-01 (latest session): the web dev server is now reachable and stable in the browser.**
+> **2026-06-02 (latest session): the findings-verification mechanic is BUILT but NOT yet run
+> end-to-end, and a code review surfaced 3 issues to fix first.** The agent now reports findings via
+> a built-in `report_finding` tool and the harness verifies each against the target's ground truth
+> (for Juice Shop, the `/api/Challenges` `solved` flag). See **Completed milestones → step 6** for
+> what was built, and **Remaining work → step 4** for the 3 review findings the NEXT agent should fix.
+> Design plan: `/home/adost/.claude/plans/analyze-the-documentation-make-sunny-raccoon.md`.
+> Branch: `master` (worktree `.claude/worktrees/curried-leaping-popcorn`). Changes are uncommitted.
+
+> **2026-06-01 session: the web dev server is now reachable and stable in the browser.**
 > Two issues were fixed — see "Completed milestones → step 5". TL;DR:
 > 1. **The operator UI is at `/agent`, NOT `/`.** `localhost:3000/` is the deliberately-unlinked CTF
 >    target stub. The control panel + live agent stream live at `/agent` (also `/console`,
@@ -254,6 +262,43 @@ never forwards to the container — it times out. IPv4 works. Reproduced from th
 `/agent`, confirm reasoning + tool_call + tool_result events stream into the LiveStream). The plumbing
 and reachability are now confirmed working — this is the obvious next thing to actually do.
 
+### ✅ 6. Findings verification mechanic — BUILT 2026-06-02 (3 review fixes + live run pending)
+The agent now *returns* findings and the harness *verifies* them against the target's ground truth.
+**Goal chosen:** verify a returned finding that matches a known Juice Shop vulnerability. Juice Shop's
+`GET /api/Challenges` is the ground truth — each challenge's `solved` flag flips to `true` only when
+its server-side detector sees the exploit actually succeed. Confirmed live: the API returns
+`data[]` with `key`/`name`/`category`/`difficulty`/`solved`.
+
+**Design (Approach A — agent reports → pluggable verifier; chosen with the user):**
+- **`agent/verification.py` (NEW)** — a `Verifier` abstraction so other exercises plug in without
+  rewiring the loop:
+  - `JuiceShopChallengeVerifier` — fetches `/api/Challenges` (3s cache), matches a finding by
+    `challenge_key` (exact) else title substring, returns `verified` / `unconfirmed` / `unmatched`,
+    or `unverifiable` if the catalog isn't reachable. Also `catalog_text()` for the agent tool.
+  - `FlagMatchVerifier` — fallback for non-Juice-Shop targets: `verified` only if a flag was captured.
+  - `select_verifier(target_url)` — host-hint selection (**see Fix #2 — too fragile**).
+- **`agent/main.py`** — two built-in agent tools handled in-process (NOT forwarded to MCP), added to
+  `anthropic_tools` and dispatched in the tool loop:
+  - `list_known_vulnerabilities()` → returns the catalog so the agent uses the right `challenge_key`.
+  - `report_finding(title, severity, detail, challenge_key?, captured_flag?)` → builds a finding,
+    runs `verifier.verify(...)`, emits a new **`{"type":"finding", ...}` SSE event**, appends to
+    `tasks[task_id]["findings"]`, and persists to `results/<task_id>/findings.jsonl` (`_persist_finding`,
+    best-effort). Returns the verdict text to Claude so it keeps working until VERIFIED.
+  - System prompt updated to instruct: list first, then report; keep going if UNCONFIRMED.
+- **`docker-compose.yml`** — added `- ./results:/app/results` to the `agent` service (findings persist
+  to the repo-root `results/`). `RESULTS_DIR` env (default `/app/results`) overrides.
+- **Frontend** — `types.ts` adds `VerificationStatus` + `FindingVerification` and an optional
+  `Finding.verification`; `task-context.tsx` handles `finding` events (snake_case→camelCase map),
+  exposes a live `findings[]`, resets on `startTask`; `findings-list.tsx` renders a color-coded
+  verification badge (verified=emerald/check, unconfirmed=amber, unmatched/unverifiable=muted) with
+  the matched challenge name; `/findings` (now `"use client"`) and `/console` show live findings,
+  falling back to mock (**see Fix #1**).
+
+**Verified:** agent `py_compile` clean; Juice Shop `/api/Challenges` shape confirmed live.
+**NOT verified:** frontend lint/build (no `node_modules` in this worktree) and a real end-to-end run.
+**Note:** the old console "Flags captured" / findings-count placeholders were left as-is — out of
+scope for this change.
+
 ---
 
 ## Remaining work (priority order)
@@ -264,33 +309,56 @@ and reachability are now confirmed working — this is the obvious next thing to
 `docker compose up -d --build tools agent juice-shop`, start two tasks against the same target, and
 confirm the second task's `r` recall surfaces the first task's stored episode.
 
-### 4. Design and implement the findings mechanic (highest product value — NOW THE TOP PRIORITY)
+### 4. Fix 3 code-review findings on the findings mechanic, then run it end-to-end (TOP PRIORITY)
 
-> The streaming plumbing this needs now exists (the 2026-06-01 rework): the agent already emits
-> structured SSE events with stable `id`s, and `task-context.tsx` already demonstrates the
-> merge-by-`id` and new-event-type patterns. A `finding` event slots straight into the same
-> `LiveStream`. This stayed the top remaining product feature; the rework didn't touch it.
+The findings-verification mechanic is implemented (see Completed milestones → step 6). A high-effort
+`/code-review` on the uncommitted diff (2026-06-02) surfaced **3 issues to fix before merging**. None
+are crash bugs; agent `py_compile` is clean and Juice Shop's `/api/Challenges` was confirmed to return
+the expected shape. The frontend lint/build was **NOT** run (this worktree has no `node_modules`; bare
+`node` isn't on PATH — needs the in-container or Windows-shim install).
 
-Currently undefined. The `Finding` type is fully specified in `web/src/lib/types.ts`:
-```ts
-interface Finding {
-  id: string; title: string; severity: FindingSeverity; target: string;
-  detail: string; capturedFlag?: string; ts: string;
-}
-```
+**Fix #1 (medium) — misleading mock fallback during a live run.**
+`web/src/app/(operator)/console/page.tsx` (~line 45) and `web/src/app/(operator)/findings/page.tsx`
+both do `const findings = liveFindings.length > 0 ? liveFindings : mockFindings`. During a real run
+that hasn't produced a finding yet (`status === "running"`, `liveFindings` empty), the UI shows the
+fabricated `mockFindings` — including a fake captured flag `CTF{idor-profile-leak}`. The console has
+**no** "sample data" disclaimer (the findings page at least labels it `(sample data)`).
+- **Fix:** gate the mock fallback on run state — only fall back to mock when no run has started
+  (e.g. `taskId === null` from `useTask()`), and show an empty state (`<FindingsList findings={[]} />`)
+  once a run is active. Add a sample-data indicator to the console card too. Prefer fixing both pages
+  the same way.
 
-**Recommended approach:**
-1. **Agent side** (`agent/main.py`): After each tool result, add a second Claude call (or extend the system prompt) asking it to emit a structured JSON finding if the result indicates a vulnerability. Append findings to `tasks[task_id]["findings"]` list. Expose them via:
-   - `GET /tasks/{id}` — include `findings` array in response
-   - New SSE event type `{"type":"finding", "finding":{...}}` streamed alongside reasoning/tool_call
-2. **Frontend** (`web/src/lib/task-context.tsx`): Add `findings: Finding[]` state; handle `type === "finding"` SSE events; expose via `useTask()`.
-3. **`/findings` page** (`web/src/app/(operator)/findings/page.tsx`): Replace `mockFindings` with live `findings` from `useTask()`. Make it a `"use client"` component.
-4. **Console findings card** (`web/src/app/(operator)/console/page.tsx`): Replace hardcoded `0` with `findings.length`.
+**Fix #2 (medium) — verifier selection is a fragile host-substring match, not a capability probe.**
+`agent/verification.py` → `select_verifier()` (~line 205) returns `JuiceShopChallengeVerifier` only
+when `"juice" in host`. A real Juice Shop reached by IP or an alias (e.g. `http://10.0.0.5:3000`)
+falls back to `FlagMatchVerifier`: `list_known_vulnerabilities` returns "no catalog", the agent can't
+supply a `challenge_key`, and every genuine exploit is reported `unverifiable` — the core mechanic
+silently never runs. (The plan intended a `/api/Challenges` probe, which wasn't implemented.)
+- **Fix:** either (a) lazily probe `{base}/api/Challenges` to choose, or (b) simpler — always attempt
+  `JuiceShopChallengeVerifier` and let it self-degrade to `unverifiable` when the catalog 404s/errs;
+  keep `FlagMatchVerifier` only as a flag-capture supplement. A small composite verifier
+  (try challenge API → else flag match) is the cleanest, most extensible form.
 
-**Alternative (simpler):** Let the agent decide; look for a `{"type":"finding"}` SSE event emitted when Claude's text block contains a finding JSON. Requires prompt engineering but no second LLM call.
+**Fix #3 (low) — `in` operator prototype-chain pitfall.**
+`web/src/components/operator/tool-call-item.tsx` (~line 44): `const isBrain = tool.name in BRAIN_TOOLS`
+also matches inherited `Object.prototype` keys, so a tool named `constructor`/`toString`/
+`hasOwnProperty` would be mislabeled as a brain tool with an `undefined` label. Not reachable with the
+current tool names, but a latent defect if the MCP tool set grows.
+- **Fix:** use `Object.prototype.hasOwnProperty.call(BRAIN_TOOLS, tool.name)` (and the same for the
+  `BRAIN_TOOLS[tool.name]` lookup), or back `BRAIN_TOOLS` with a `Map`.
 
-> If brain is enabled (step 3), persist confirmed findings to brain too (`s(target="episodic", …)`)
-> so they survive restarts and seed recall on future runs — the in-memory store does not.
+**After the fixes — run it end-to-end (still not done):**
+`docker compose up -d --build agent` (recreates the agent to pick up the new `./results:/app/results`
+volume + `verification.py`), then from `http://127.0.0.1:3000/agent` start a task: target
+`http://juice-shop:3000`, goal e.g. *"Log in as the admin account via SQL injection."* Confirm a
+**Verified** badge appears on `/findings` once Juice Shop flips that challenge to `solved`, cross-check
+`curl -s http://localhost:3001/api/Challenges/ | jq '.data[] | select(.solved) | {key,name}'`, and
+confirm `results/<task_id>/findings.jsonl`. Negative path: a bogus finding should show
+**Unconfirmed**/**Unmatched**, not Verified.
+
+> If brain is enabled (step 3), consider also persisting confirmed findings to brain
+> (`s(target="episodic", …)`) so they seed recall on future runs — the in-memory store + jsonl don't
+> feed back into the agent's memory.
 
 ### 5. Add file logging to the agent
 
@@ -348,8 +416,9 @@ Add `OPERATOR_TOKEN` to `.env.example` and `docker-compose.yml` web service envi
 | `.env.example` | Copy to `.env`, fill in `ANTHROPIC_API_KEY` |
 | `web/next.config.ts` | `/api/*` rewrite rule |
 | `web/src/lib/task-context.tsx` | React context — TaskProvider, useTask(), live SSE state |
-| `web/src/lib/mock-data.ts` | Mock data (findings still here; replace when step 3 done) |
-| `web/src/lib/types.ts` | Domain types — Finding, ActivityEvent, ToolName, etc. |
+| `web/src/lib/mock-data.ts` | Mock data — now only a *fallback* before a run produces findings (see Fix #1) |
+| `web/src/lib/types.ts` | Domain types — Finding (+ FindingVerification), ActivityEvent, ToolName, etc. |
+| `agent/verification.py` | NEW — Verifier abstraction + JuiceShopChallengeVerifier (findings ground truth) |
 | `web/src/components/operator/` | Operator console UI components |
 | `web/src/app/(operator)/` | Operator pages: /console, /agent, /activity, /findings |
 | `web/src/app/(target)/` | CTF target surface (stub — implement in step 6) |

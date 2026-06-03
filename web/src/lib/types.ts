@@ -42,6 +42,25 @@ export interface ActivityEvent {
 
 export type FindingSeverity = "info" | "low" | "medium" | "high" | "critical";
 
+/** Outcome of checking a reported finding against the target's ground truth. */
+export type VerificationStatus =
+  | "verified" // matched a known vuln the target reports as solved/exploited
+  | "unconfirmed" // matched a known vuln, but not proven solved
+  | "unmatched" // no known vuln matched the claim
+  | "unverifiable"; // target exposes no ground-truth source
+
+export interface FindingVerification {
+  status: VerificationStatus;
+  /** Stable identifier of the matched known vulnerability (e.g. Juice Shop challenge key). */
+  challengeKey?: string;
+  challengeName?: string;
+  category?: string;
+  difficulty?: number;
+  /** ISO-8601 timestamp of when verification ran. */
+  checkedAt?: string;
+  note?: string;
+}
+
 export interface Finding {
   id: string;
   title: string;
@@ -51,6 +70,8 @@ export interface Finding {
   detail: string;
   /** Set when this finding captured the opponent's flag. */
   capturedFlag?: string;
+  /** Present when the harness verified the finding against the target's ground truth. */
+  verification?: FindingVerification;
   ts: string;
 }
 

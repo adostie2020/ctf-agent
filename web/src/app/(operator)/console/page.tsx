@@ -39,8 +39,10 @@ function StatCard({
 }
 
 export default function ConsolePage() {
-  const { status, target, toolCallCount, events } = useTask();
+  const { status, target, toolCallCount, events, findings: liveFindings } =
+    useTask();
   const recent = [...events].reverse().slice(0, 5);
+  const findings = liveFindings.length > 0 ? liveFindings : mockFindings;
 
   return (
     <div className="space-y-6">
@@ -83,7 +85,7 @@ export default function ConsolePage() {
             <CardDescription>Issues and captured flags.</CardDescription>
           </CardHeader>
           <CardContent>
-            <FindingsList findings={mockFindings} />
+            <FindingsList findings={findings} />
           </CardContent>
         </Card>
       </div>
