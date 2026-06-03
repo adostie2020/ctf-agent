@@ -4,6 +4,7 @@ import os
 import time
 import uuid
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
 
 import anthropic
 import httpx
@@ -14,6 +15,8 @@ from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel
+
+from verification import select_verifier
 
 app = FastAPI(title="CTF Red-Team Agent")
 
@@ -26,8 +29,63 @@ BRAIN_NAMESPACE = os.environ.get("BRAIN_NAMESPACE", "ctf-agent")
 
 MAX_TURNS = 15
 
-# In-memory task store: task_id -> {status, result, queue}
+# Where verified/reported findings are persisted (one JSON line per finding).
+RESULTS_DIR = os.environ.get("RESULTS_DIR", "/app/results")
+
+# In-memory task store: task_id -> {status, result, queue, findings}
 tasks: dict[str, dict] = {}
+
+# Built-in agent tools handled inside run_agent (not forwarded to the MCP server).
+# They give the agent a uniform channel to report findings and to learn the
+# target's catalog of known vulnerabilities so it can label findings correctly.
+BUILTIN_TOOLS = [
+    {
+        "name": "list_known_vulnerabilities",
+        "description": (
+            "List the known vulnerabilities (challenges) for the current target, each "
+            "with a stable `key`. Call this BEFORE report_finding so you can pass the "
+            "correct challenge_key. Returns key / name / category / difficulty and "
+            "whether each is already solved."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "report_finding",
+        "description": (
+            "Report a vulnerability you have found or exploited. The harness verifies it "
+            "against the target's ground truth (for Juice Shop, whether the matching "
+            "challenge is now solved) and returns the verdict. Call "
+            "list_known_vulnerabilities first to get the right challenge_key."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short title of the vulnerability."},
+                "severity": {
+                    "type": "string",
+                    "enum": ["info", "low", "medium", "high", "critical"],
+                },
+                "detail": {
+                    "type": "string",
+                    "description": "How you found/exploited it and the impact.",
+                },
+                "challenge_key": {
+                    "type": "string",
+                    "description": (
+                        "Juice Shop challenge key from list_known_vulnerabilities, "
+                        "when the finding maps to a known challenge."
+                    ),
+                },
+                "captured_flag": {
+                    "type": "string",
+                    "description": "Flag value captured, if any.",
+                },
+            },
+            "required": ["title", "severity", "detail"],
+        },
+    },
+]
+BUILTIN_TOOL_NAMES = {t["name"] for t in BUILTIN_TOOLS}
 
 # In-memory cache for the brain Bearer token (client_credentials grant).
 _brain_token_cache: dict[str, object] = {"access_token": None, "expires_at": 0.0}
@@ -47,7 +105,7 @@ class TaskStatus(BaseModel):
 @app.post("/tasks", status_code=202)
 async def create_task(req: TaskRequest) -> dict:
     task_id = str(uuid.uuid4())
-    tasks[task_id] = {"status": "pending", "result": None, "queue": None}
+    tasks[task_id] = {"status": "pending", "result": None, "queue": None, "findings": []}
     asyncio.create_task(run_agent(task_id, req.target_url, req.goal))
     return {"task_id": task_id}
 
@@ -143,7 +201,14 @@ def _build_system_prompt(brain_enabled: bool) -> str:
         "(nmap, sqlmap, ffuf, nikto, http_request). You operate only on "
         "organizer-owned, deliberately vulnerable targets in an authorized, "
         "isolated CTF environment. Use the tools systematically to find "
-        "vulnerabilities and capture flags."
+        "vulnerabilities and capture flags.\n\n"
+        "When you find or exploit a vulnerability, report it: FIRST call "
+        "list_known_vulnerabilities() to see the target's catalog of known "
+        "vulnerabilities and find the matching entry, THEN call report_finding(...) "
+        "with that challenge_key. The harness verifies each finding against the "
+        "target's ground truth and tells you whether it is confirmed — if a finding "
+        "comes back UNCONFIRMED, the exploit has not actually succeeded yet, so keep "
+        "working until it is VERIFIED."
     )
     if not brain_enabled:
         return base
@@ -164,13 +229,7 @@ def _build_system_prompt(brain_enabled: bool) -> str:
 
 
 def _root_causes(exc: BaseException) -> list[BaseException]:
-    """Flatten an (anyio) ExceptionGroup down to its leaf exceptions.
-
-    The MCP client connections run inside anyio task groups, so any error
-    raised in the agentic loop (e.g. an Anthropic API error) reaches our
-    handler wrapped — often doubly-nested — in an ExceptionGroup whose str()
-    is just "unhandled errors in a TaskGroup". This recovers the real causes.
-    """
+    """Flatten an (anyio) ExceptionGroup down to its leaf exceptions."""
     subs = getattr(exc, "exceptions", None)
     if subs:
         leaves: list[BaseException] = []
@@ -180,10 +239,66 @@ def _root_causes(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
+def _persist_finding(task_id: str, finding: dict) -> None:
+    """Append a finding to results/<task_id>/findings.jsonl. Best-effort."""
+    try:
+        task_dir = os.path.join(RESULTS_DIR, task_id)
+        os.makedirs(task_dir, exist_ok=True)
+        with open(os.path.join(task_dir, "findings.jsonl"), "a") as fh:
+            fh.write(json.dumps(finding) + "\n")
+    except Exception:
+        pass
+
+
+async def _catalog_text(verifier) -> str:
+    fn = getattr(verifier, "catalog_text", None)
+    if fn is None:
+        return (
+            "No known-vulnerability catalog is available for this target; report "
+            "findings normally and they will be verified by flag capture."
+        )
+    return await fn()
+
+
+async def _handle_report_finding(
+    task_id: str, target_url: str, verifier, args: dict, queue: asyncio.Queue
+) -> str:
+    """Build, verify, emit, and persist a reported finding. Returns the verdict text."""
+    finding = {
+        "type": "finding",
+        "id": str(uuid.uuid4()),
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "title": args.get("title") or "Untitled finding",
+        "severity": args.get("severity") or "info",
+        "target": target_url,
+        "detail": args.get("detail") or "",
+        "challenge_key": args.get("challenge_key"),
+        "captured_flag": args.get("captured_flag"),
+    }
+    result = await verifier.verify(args)
+    finding["verification"] = result.to_dict()
+
+    await queue.put(f"data: {json.dumps(finding)}\n\n")
+    tasks[task_id].setdefault("findings", []).append(finding)
+    _persist_finding(task_id, finding)
+
+    v = finding["verification"]
+    parts = [f"Finding recorded (id {finding['id']}). Verdict: {v['status'].upper()}."]
+    if v.get("challenge_name"):
+        parts.append(f"Matched challenge '{v['challenge_name']}' (key {v.get('challenge_key')}).")
+    if v.get("note"):
+        parts.append(v["note"])
+    return " ".join(parts)
+
+
 async def run_agent(task_id: str, target_url: str, goal: str) -> None:
     queue: asyncio.Queue = asyncio.Queue()
     tasks[task_id]["queue"] = queue
     tasks[task_id]["status"] = "running"
+
+    # Pick a ground-truth verifier for this target (Juice Shop challenge API,
+    # otherwise a flag-capture fallback).
+    verifier = select_verifier(target_url)
 
     async def emit_system(text: str) -> None:
         await queue.put(f"data: {json.dumps({'type': 'reasoning', 'content': text})}\n\n")
@@ -232,6 +347,8 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 }
                 for tool in all_tools
             ]
+            # Built-in findings tools handled locally (not via any MCP session).
+            anthropic_tools += BUILTIN_TOOLS
 
             client = anthropic.AsyncAnthropic()
 
@@ -297,18 +414,33 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 # Execute tool calls and collect results
                 tool_results = []
                 for block in tool_use_blocks:
-                    session = tool_owner.get(block.name, tools_session)
                     is_error = False
-                    try:
-                        mcp_result = await session.call_tool(block.name, arguments=block.input)
-                        result_content = (
-                            mcp_result.content[0].text
-                            if mcp_result.content
-                            else ""
-                        )
-                    except Exception as tool_exc:
-                        result_content = f"Tool error: {tool_exc}"
-                        is_error = True
+                    if block.name in BUILTIN_TOOL_NAMES:
+                        # Findings tools are handled in-process: report_finding
+                        # verifies + emits a finding event; list_known_vulnerabilities
+                        # returns the target's catalog.
+                        try:
+                            if block.name == "report_finding":
+                                result_content = await _handle_report_finding(
+                                    task_id, target_url, verifier, block.input, queue
+                                )
+                            else:  # list_known_vulnerabilities
+                                result_content = await _catalog_text(verifier)
+                        except Exception as tool_exc:
+                            result_content = f"Tool error: {tool_exc}"
+                            is_error = True
+                    else:
+                        session = tool_owner.get(block.name, tools_session)
+                        try:
+                            mcp_result = await session.call_tool(block.name, arguments=block.input)
+                            result_content = (
+                                mcp_result.content[0].text
+                                if mcp_result.content
+                                else ""
+                            )
+                        except Exception as tool_exc:
+                            result_content = f"Tool error: {tool_exc}"
+                            is_error = True
 
                     # Stream the tool result back to the operator console so the
                     # call and its output are paired by id.

@@ -1,3 +1,5 @@
+"use client";
+
 import {
   Card,
   CardContent,
@@ -6,9 +8,16 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { FindingsList } from "@/components/operator/findings-list";
+import { useTask } from "@/lib/task-context";
 import { mockFindings } from "@/lib/mock-data";
 
 export default function FindingsPage() {
+  const { findings: liveFindings } = useTask();
+  // Show findings reported by the running agent; fall back to the static demo
+  // set when no task has produced any yet.
+  const findings = liveFindings.length > 0 ? liveFindings : mockFindings;
+  const isLive = liveFindings.length > 0;
+
   return (
     <div className="space-y-6">
       <header>
@@ -21,10 +30,12 @@ export default function FindingsPage() {
       <Card>
         <CardHeader>
           <CardTitle>All findings</CardTitle>
-          <CardDescription>{mockFindings.length} total</CardDescription>
+          <CardDescription>
+            {findings.length} total{isLive ? "" : " (sample data)"}
+          </CardDescription>
         </CardHeader>
         <CardContent>
-          <FindingsList findings={mockFindings} />
+          <FindingsList findings={findings} />
         </CardContent>
       </Card>
     </div>

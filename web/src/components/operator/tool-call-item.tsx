@@ -19,6 +19,19 @@ const TOOL_ACCENT: Record<string, string> = {
   nikto: "text-amber-400",
 };
 
+// Brain persistent-memory tools (r/s/ss/p/f/a/rr). Shown with a friendly label
+// and a "brain" badge so an operator can see memory ops happening — and their
+// returned response — distinct from the security scans.
+const BRAIN_TOOLS: Record<string, string> = {
+  r: "recall",
+  s: "store",
+  ss: "session",
+  p: "profile",
+  f: "feedback",
+  a: "admin",
+  rr: "research",
+};
+
 const STATUS_DOT: Record<ToolCallStatus, string> = {
   pending: "bg-amber-500 animate-pulse",
   done: "bg-emerald-500",
@@ -28,7 +41,11 @@ const STATUS_DOT: Record<ToolCallStatus, string> = {
 export function ToolCallItem({ tool }: { tool: ToolCall }) {
   // Auto-expand while pending or on error; collapse once a result lands clean.
   const [open, setOpen] = React.useState(tool.status !== "done");
-  const accent = TOOL_ACCENT[tool.name] ?? "text-foreground";
+  const isBrain = tool.name in BRAIN_TOOLS;
+  const label = isBrain ? BRAIN_TOOLS[tool.name] : tool.name;
+  const accent = isBrain
+    ? "text-fuchsia-400"
+    : TOOL_ACCENT[tool.name] ?? "text-foreground";
 
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-muted/30">
@@ -47,8 +64,13 @@ export function ToolCallItem({ tool }: { tool: ToolCall }) {
           className={cn("size-1.5 shrink-0 rounded-full", STATUS_DOT[tool.status])}
         />
         <span className={cn("font-mono text-xs font-semibold", accent)}>
-          {tool.name}
+          {label}
         </span>
+        {isBrain && (
+          <span className="rounded bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-fuchsia-300">
+            brain
+          </span>
+        )}
         {tool.status === "pending" && (
           <Loader2 className="size-3 shrink-0 animate-spin text-muted-foreground" />
         )}

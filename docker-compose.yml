@@ -21,6 +21,8 @@ services:
       - "8000:8000"
     volumes:
       - ./agent:/app
+      # Persist findings to the repo-root results/ dir (results/<task_id>/findings.jsonl).
+      - ./results:/app/results
     depends_on:
       - tools
     environment:

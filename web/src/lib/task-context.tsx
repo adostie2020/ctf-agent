@@ -1,7 +1,13 @@
 "use client";
 
 import * as React from "react";
-import type { ActivityEvent, AgentStatus, ToolCall } from "@/lib/types";
+import type {
+  ActivityEvent,
+  AgentStatus,
+  Finding,
+  FindingVerification,
+  ToolCall,
+} from "@/lib/types";
 
 interface TaskState {
   taskId: string | null;
@@ -9,6 +15,8 @@ interface TaskState {
   target: string;
   goal: string;
   events: ActivityEvent[];
+  /** Findings reported by the agent during the current run, verified by the harness. */
+  findings: Finding[];
   toolCallCount: number;
   /** ISO-8601 timestamp of the current run's start, or null when idle. */
   startedAt: string | null;
@@ -24,6 +32,7 @@ const TaskContext = React.createContext<TaskState>({
   target: "",
   goal: "",
   events: [],
+  findings: [],
   toolCallCount: 0,
   startedAt: null,
   error: null,
@@ -45,6 +54,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
   const [target, setTarget] = React.useState("");
   const [goal, setGoal] = React.useState("");
   const [events, setEvents] = React.useState<ActivityEvent[]>([]);
+  const [findings, setFindings] = React.useState<Finding[]>([]);
   const [toolCallCount, setToolCallCount] = React.useState(0);
   const [startedAt, setStartedAt] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -66,6 +76,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
       esRef.current = null;
       setError(null);
       setToolCallCount(0);
+      setFindings([]);
       setTarget(targetUrl);
       setGoal(taskGoal);
       setStartedAt(new Date().toISOString());
@@ -149,6 +160,38 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
+        if (type === "finding") {
+          const rawVerification = parsed.verification as
+            | Record<string, unknown>
+            | undefined;
+          const verification: FindingVerification | undefined = rawVerification
+            ? {
+                status:
+                  (rawVerification.status as FindingVerification["status"]) ??
+                  "unverifiable",
+                challengeKey: rawVerification.challenge_key as string | undefined,
+                challengeName: rawVerification.challenge_name as string | undefined,
+                category: rawVerification.category as string | undefined,
+                difficulty: rawVerification.difficulty as number | undefined,
+                checkedAt: rawVerification.checked_at as string | undefined,
+                note: rawVerification.note as string | undefined,
+              }
+            : undefined;
+          const finding: Finding = {
+            id: (parsed.id as string) ?? crypto.randomUUID(),
+            title: (parsed.title as string) ?? "Untitled finding",
+            severity:
+              (parsed.severity as Finding["severity"]) ?? "info",
+            target: (parsed.target as string) ?? "",
+            detail: (parsed.detail as string) ?? "",
+            capturedFlag: (parsed.captured_flag as string) || undefined,
+            verification,
+            ts: (parsed.ts as string) ?? new Date().toISOString(),
+          };
+          setFindings((prev) => [...prev, finding]);
+          return;
+        }
+
         if (type === "tool_result") {
           const resultId = parsed.id as string;
           const isError = Boolean(parsed.is_error);
@@ -199,6 +242,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
         target,
         goal,
         events,
+        findings,
         toolCallCount,
         startedAt,
         error,
