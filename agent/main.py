@@ -163,6 +163,23 @@ def _build_system_prompt(brain_enabled: bool) -> str:
     )
 
 
+def _root_causes(exc: BaseException) -> list[BaseException]:
+    """Flatten an (anyio) ExceptionGroup down to its leaf exceptions.
+
+    The MCP client connections run inside anyio task groups, so any error
+    raised in the agentic loop (e.g. an Anthropic API error) reaches our
+    handler wrapped — often doubly-nested — in an ExceptionGroup whose str()
+    is just "unhandled errors in a TaskGroup". This recovers the real causes.
+    """
+    subs = getattr(exc, "exceptions", None)
+    if subs:
+        leaves: list[BaseException] = []
+        for sub in subs:
+            leaves.extend(_root_causes(sub))
+        return leaves
+    return [exc]
+
+
 async def run_agent(task_id: str, target_url: str, goal: str) -> None:
     queue: asyncio.Queue = asyncio.Queue()
     tasks[task_id]["queue"] = queue
@@ -237,13 +254,22 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             ]
 
             for _turn in range(MAX_TURNS):
-                response = await client.messages.create(
-                    model="claude-sonnet-4-6",
-                    max_tokens=4096,
-                    system=_build_system_prompt(brain_enabled),
-                    messages=messages,
-                    tools=anthropic_tools,
-                )
+                try:
+                    response = await client.messages.create(
+                        model="claude-sonnet-4-6",
+                        max_tokens=4096,
+                        system=_build_system_prompt(brain_enabled),
+                        messages=messages,
+                        tools=anthropic_tools,
+                    )
+                except anthropic.APIError as api_exc:
+                    # Surface the real Claude API error (e.g. credit balance,
+                    # rate limit) before it propagates into the MCP task groups
+                    # and gets wrapped as an opaque "TaskGroup" ExceptionGroup.
+                    await emit_system(f"Claude API error: {api_exc}")
+                    tasks[task_id]["status"] = "error"
+                    tasks[task_id]["result"] = str(api_exc)
+                    break
 
                 tool_use_blocks = []
                 for block in response.content:
@@ -307,11 +333,27 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 if tool_results:
                     messages.append({"role": "user", "content": tool_results})
 
-        tasks[task_id]["status"] = "done"
+            # Mark complete inside the AsyncExitStack block, before the MCP
+            # connections are torn down. Closing the tools SSE client can raise
+            # an anyio "unhandled errors in a TaskGroup" during teardown; doing
+            # this here means that teardown noise can't flip a finished run.
+            # Don't overwrite a terminal state already set in the loop (e.g. an
+            # API error that broke out early).
+            if tasks[task_id]["status"] == "running":
+                tasks[task_id]["status"] = "done"
 
     except Exception as exc:
-        tasks[task_id]["status"] = "error"
-        tasks[task_id]["result"] = str(exc)
+        # Only record an error if the run didn't already reach a terminal state.
+        # This covers two cases: (1) a teardown-race exception after a completed
+        # run must not flip it to error; (2) an in-loop error we already reported
+        # cleanly must not be clobbered by the opaque TaskGroup wrapper. When this
+        # IS the first failure, unwrap the ExceptionGroup so the operator console
+        # shows the real cause instead of "unhandled errors in a TaskGroup".
+        if tasks[task_id]["status"] == "running":
+            leaves = _root_causes(exc)
+            message = "; ".join(f"{type(e).__name__}: {e}" for e in leaves) or str(exc)
+            tasks[task_id]["status"] = "error"
+            tasks[task_id]["result"] = message
 
     finally:
         await queue.put(None)

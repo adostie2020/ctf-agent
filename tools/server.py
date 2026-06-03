@@ -7,6 +7,7 @@ from mcp.server.sse import SseServerTransport
 from mcp.types import TextContent, Tool
 from starlette.applications import Starlette
 from starlette.requests import Request
+from starlette.responses import Response
 from starlette.routing import Mount, Route
 
 MAX_OUTPUT = 8192
@@ -240,9 +241,16 @@ async def _nikto(args: dict) -> str:
 sse = SseServerTransport("/messages/")
 
 
-async def handle_sse(request: Request) -> None:
-    async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
-        await server.run(streams[0], streams[1], server.create_initialization_options())
+async def handle_sse(request: Request) -> Response:
+    try:
+        async with sse.connect_sse(request.scope, request.receive, request._send) as streams:
+            await server.run(streams[0], streams[1], server.create_initialization_options())
+    except Exception:
+        # SSE client disconnected; Starlette teardown race on request._send.
+        # Treat as a clean close rather than an ASGI exception. (CancelledError
+        # derives from BaseException, so normal cancellation still propagates.)
+        pass
+    return Response(status_code=204)
 
 
 starlette_app = Starlette(

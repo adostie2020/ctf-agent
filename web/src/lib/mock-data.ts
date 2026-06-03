@@ -10,7 +10,7 @@ import type {
 
 export const mockAgentState: AgentState = {
   status: "running",
-  target: "http://juice-shop:3001",
+  target: "http://juice-shop:3000",
   startedAt: "2026-05-24T09:14:02Z",
   model: "claude-sonnet-4-6",
   flagsCaptured: 1,
@@ -21,7 +21,7 @@ export const mockTargets: Target[] = [
   {
     id: "t-juice",
     name: "Juice Shop",
-    url: "http://juice-shop:3001",
+    url: "http://juice-shop:3000",
     scope: "in-scope",
   },
   {
@@ -37,7 +37,7 @@ export const mockActivity: ActivityEvent[] = [
     id: "e1",
     ts: "2026-05-24T09:14:02Z",
     kind: "system",
-    text: "Agent started against http://juice-shop:3001",
+    text: "Agent started against http://juice-shop:3000",
   },
   {
     id: "e2",
@@ -54,7 +54,7 @@ export const mockActivity: ActivityEvent[] = [
       status: "done",
       name: "nikto",
       summary: "Web server scan",
-      request: "nikto -h http://juice-shop:3001",
+      request: "nikto -h http://juice-shop:3000",
       response: "Found: missing security headers, /ftp/ directory listing enabled",
       durationMs: 4200,
     },
@@ -74,7 +74,7 @@ export const mockActivity: ActivityEvent[] = [
       status: "done",
       name: "http_request",
       summary: "Fetch /ftp/ directory listing",
-      request: "GET http://juice-shop:3001/ftp/",
+      request: "GET http://juice-shop:3000/ftp/",
       response: "200 OK — directory index with acquiry.md, legal.md, package.json.bak",
       durationMs: 880,
     },
@@ -88,7 +88,7 @@ export const mockActivity: ActivityEvent[] = [
       status: "done",
       name: "ffuf",
       summary: "Fuzz /rest/user/ endpoints",
-      request: "ffuf -u http://juice-shop:3001/rest/user/FUZZ -w common.txt",
+      request: "ffuf -u http://juice-shop:3000/rest/user/FUZZ -w common.txt",
       response: "Found: /rest/user/whoami (200), /rest/user/login (401)",
       durationMs: 15300,
     },
@@ -108,7 +108,7 @@ export const mockActivity: ActivityEvent[] = [
       status: "done",
       name: "sqlmap",
       summary: "SQLi test on login",
-      request: "sqlmap -u http://juice-shop:3001/rest/user/login --data 'email=a&password=b' --batch",
+      request: "sqlmap -u http://juice-shop:3000/rest/user/login --data 'email=a&password=b' --batch",
       response: "Parameter 'email' is injectable (boolean-based blind, time-based blind)",
       durationMs: 760,
     },
@@ -117,7 +117,7 @@ export const mockActivity: ActivityEvent[] = [
     id: "e9",
     ts: "2026-05-24T09:14:55Z",
     kind: "system",
-    text: "Flag captured from http://juice-shop:3001",
+    text: "Flag captured from http://juice-shop:3000",
   },
 ];
 

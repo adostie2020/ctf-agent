@@ -59,7 +59,12 @@ services:
       - AGENT_URL=http://agent:8000
     networks:
       - security-net
-    command: sh -c "npm install && npm run dev"
+    # Production build, not `next dev`: the Turbopack dev HMR websocket can't
+    # connect through the Docker Desktop port proxy on this Windows/WSL2 box,
+    # which breaks client hydration (buttons dead, no requests fire). A prod
+    # build has no HMR socket and hydrates normally. Rebuild after frontend
+    # edits (recreate the container) since there's no hot reload.
+    command: sh -c "npm install && npm run build && npm start"
 
   juice-shop:
     image: bkimminich/juice-shop:latest

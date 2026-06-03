@@ -1,6 +1,89 @@
 # Handoff: CTF Red-Team Agent Platform
 
-> **2026-06-01 (latest session): the web dev server is now reachable and stable in the browser.**
+> **2026-06-03 (LATEST session): DIAGNOSIS ONLY — no code changes. The latest frontend run
+> "failed" functionally: every tool call returned 404 and it found nothing. Root cause: the run's
+> tool calls hit the TOOLS MCP SERVER ITSELF (`127.0.0.1:9876`), not Juice Shop. Read this first.**
+>
+> The user reported "many 404 responses from tool calls and no findings" on `/agent`. Confirmed and
+> diagnosed (made no edits — investigation only):
+>
+> 1. **Backend reported success, so the UI showed a *completed* run, not an errored one.** The latest
+>    task (`0aafe51d…`) ended `status: "done"`, `result: null`. So `task-context.tsx` treated it as a
+>    normal finish — but every `tool_result` was a 404 and nothing was found.
+> 2. **PRIMARY CAUSE — tool calls went to the wrong host.** The `tools` container logged **18,518**
+>    requests from `127.0.0.1` to its **own** uvicorn (port 9876), all 404. The paths are a signature:
+>    the full dirb `common.txt` wordlist (= `ffuf` fuzzing) plus curated Juice Shop paths
+>    `/products`, `/api/users`, `/graphql`, `/rest/...` (= manual `http_request` probes) — all aimed at
+>    `http://127.0.0.1:9876/…`, which only serves `/sse` + `/messages/` and 404s everything else.
+>    **The failed run was driven with a `target_url` whose base resolved to `localhost`/`127.0.0.1:9876`
+>    (the MCP tools port) instead of `http://juice-shop:3000`.** The exact submitted string is
+>    unrecoverable (tasks are in-memory only; `logs/` file logging still unwired — see Remaining → 5),
+>    but the network evidence is unambiguous.
+> 3. **The agent code is NOT at fault — it honors `target_url` verbatim.** Reproduced: a fresh run with
+>    `target_url=http://juice-shop:3000` produced correct calls (`nmap juice-shop`,
+>    `nikto http://juice-shop:3000`). And `juice-shop:3000` IS reachable from the tools container
+>    (verified `httpx.get` → 200, 75 KB). So the target and connectivity are fine; only the bad run's
+>    target base was wrong.
+> 4. **SECONDARY CAUSE — there is no findings pipeline, so "no findings" is partly structural.** Even a
+>    correctly-targeted run shows nothing in `/findings`: `run_agent` sets `status="done"` but **never
+>    sets `result`** (`main.py:343` — stays `null`; `result` is only set on errors at `:271`/`:356`),
+>    and it emits no `finding` events. `/findings` is still mock data. This is exactly Remaining → 4.
+>
+> **Suggested fixes (proposed, NOT applied):** (a) guard/normalize `target_url` in `create_task` so a
+> run can't be pointed at the harness ports, and echo the resolved target back in the stream; (b) set a
+> `result` summary on success; (c) wire real findings (Remaining → 4). State otherwise unchanged from
+> the 2026-06-02 banner below (brain still disabled, all 5 services up).
+>
+> ---
+> **2026-06-02 (prior session): the streaming fixes are now APPLIED + VERIFIED, and a full
+> multi-turn run streams end-to-end to `done`. Read this first.**
+> Live streaming works. The earlier "no streaming in the browser" was a chain of issues, now
+> resolved in order:
+> 1. **APPLIED & VERIFIED — the three streaming fixes from the prior banner** (agent done-status
+>    guard, tools SSE disconnect guard, default port `3001`→`3000`). A run no longer silently
+>    flips to `error` on teardown, and the tools server no longer throws on disconnect. See
+>    "Completed milestones → step 7".
+> 2. **Found the real cause of `unhandled errors in a TaskGroup`: it was masking the actual error.**
+>    Claude API calls run inside the MCP clients' anyio task groups, so any error (API/billing/rate
+>    limit) reached the handler doubly-wrapped as an opaque `ExceptionGroup`. **Fixed**: added
+>    `_root_causes()` to unwrap ExceptionGroups + a try/except around `messages.create` that emits a
+>    clean error event. Errors now reach the console readable. (`agent/main.py`)
+> 3. **The actual run blockers were ANTHROPIC ACCOUNT limits, not code:** first a 400 *"credit
+>    balance too low"* (user topped up → fixed), then a **429 rate limit (tier-1: 30,000 input
+>    tokens/min)** hit on turn 2. The 429 was driven by the **brain recall payload** + 12 tool
+>    schemas inflating the request past 30k.
+> 4. **CONFIRMED a full run works with brain DISABLED** — 4 reasoning turns, 7 paired
+>    tool_call/tool_result, clean `done`, ~46s, through the `:3000` proxy. So the pipeline is sound;
+>    brain-on at tier-1 is what trips the 429.
+>
+> **⚠️ CURRENT STATE LEFT FOR YOU:** `BRAIN_TOKEN` in `.env` (line 2) is **commented out** →
+> **brain is DISABLED**, and the agent container was recreated to pick that up. The `ANTHROPIC_API_KEY`
+> line is untouched. All 5 services are up. Browse `http://127.0.0.1:3000/agent` and Start run — it
+> streams to `done`. **To re-enable brain:** uncomment `.env` line 2 + `docker compose up -d agent`
+> — but that re-introduces the 429 at tier-1 (mitigations in "Remaining work → 0").
+>
+> ---
+> **2026-06-02 (earlier same day): SSE stream verified end-to-end through the proxy — found two
+> real bugs behind "no streaming in the browser." (Now fixed — see the LATEST banner above.)**
+> The full stack was brought up fresh (`docker compose up -d --build`, all 5 services healthy) and the
+> live SSE stream was confirmed working through the exact browser path (`:3000` → `/api/*` proxy):
+> events arrive **incrementally, not buffered** (timestamped curl: reasoning/tool_call/tool_result land
+> seconds apart, ending in `done`). So the API + Next.js proxy are NOT the problem. The user still saw
+> "no streaming," and the diagnosis found:
+> 1. **The user's actual browser run CRASHED** — task status `error`,
+>    `"unhandled errors in a TaskGroup (1 sub-exception)"`. It errored before emitting visible events,
+>    so the UI looked dead. This correlates with the `tools` MCP server throwing
+>    `TypeError: 'NoneType' object is not callable` on stream-client disconnect. **The prior handoff
+>    called that exception "known harmless log noise" — that's WRONG: it can kill a run.** Top fix.
+> 2. **Default target port is wrong.** The control panel + `mock-data.ts` default to
+>    `http://juice-shop:3001`, but inside `security-net` juice-shop listens on **3000** (3001 is only
+>    the host port mapping). The agent burns ~22s running nmap to discover this before it pivots.
+> 3. **First event takes ~9s and arrives bursty** because each turn is a *full, non-streaming* Claude
+>    completion (no token-by-token). The page sits on "running" with nothing visible, then bursts.
+> See "Completed milestones → step 6" for the full evidence and "Remaining work → 3" for the fixes.
+> Fixes were diagnosed and proposed but **NOT yet applied** (user invoked /handoff before approving).
+>
+> **2026-06-01: the web dev server is now reachable and stable in the browser.**
 > Two issues were fixed — see "Completed milestones → step 5". TL;DR:
 > 1. **The operator UI is at `/agent`, NOT `/`.** `localhost:3000/` is the deliberately-unlinked CTF
 >    target stub. The control panel + live agent stream live at `/agent` (also `/console`,
@@ -140,7 +223,12 @@ Full agentic loop verified end-to-end. Agent connects to tools MCP SSE, lists to
 
 **Bug fixed:** `tools/Dockerfile` used `echo '...\n...'` (no `-e`) for the nikto wrapper shebang — shebang and exec landed on one line. Changed to `printf`.
 
-**Known harmless log noise:** `TypeError: 'NoneType' object is not callable` from `/sse` route teardown on SSE client disconnect (Starlette disconnect race on `request._send`). Fires *after* tool result is delivered; does not affect functionality.
+**~~Known harmless log noise~~ — RECLASSIFIED 2026-06-02 as a real bug:** `TypeError: 'NoneType'
+object is not callable` from the `/sse` route teardown on SSE client disconnect (Starlette disconnect
+race on `request._send`). Often fires harmlessly *after* a tool result is delivered — BUT this session
+found it can also bubble up into the agent's MCP session as `"unhandled errors in a TaskGroup"` and
+**kill the whole run** (the user's browser task errored this way → no visible streaming). Needs a real
+fix in `tools/server.py` and/or resilience in `agent/main.py`. See step 6 + Remaining work → 3.
 
 **Compose gotcha:** running `docker compose up -d <one-service>` after others were up caused previously-started containers to disappear from `ps`. Always bring needed services up in a single `up -d tools agent juice-shop` invocation.
 
@@ -253,10 +341,108 @@ never forwards to the container — it times out. IPv4 works. Reproduced from th
 **Still NOT done:** an actual end-to-end agent run watched live in the browser (click Start run on
 `/agent`, confirm reasoning + tool_call + tool_result events stream into the LiveStream). The plumbing
 and reachability are now confirmed working — this is the obvious next thing to actually do.
+**Update 2026-06-02:** the SSE stream is now verified through the proxy (step 6), but a real
+end-to-end *browser* run still needs the step-6 fixes first (the user's browser run crashed).
+
+### ✅/⚠️ 6. Verify the live SSE stream + diagnose "no streaming in the browser" — DONE 2026-06-02
+
+Brought the full stack up fresh: `docker compose up -d --build` → all 5 containers running
+(agent:8000, tools:9876, web:3000, juice-shop:3001, dvwa:8081). The `web` service runs
+`npm install && npm run build && npm start` (prod build, per the compose comment) — **this takes
+~7 min cold** on this WSL2/9p box (npm install ~4 min silent → `next build` compiles in ~54s →
+`next start` ready in ~6s). Be patient; poll `/agent` for HTTP 200, don't assume it hung.
+
+**SSE verified working end-to-end (the API is fine):**
+- Direct (`:8000`) and proxied (`:3000` → `/api/*`, the browser path) streams both deliver
+  `reasoning` / `tool_call` / `tool_result` (paired by `id`) / `done`.
+- Timestamped curl through the proxy proved events arrive **incrementally, not buffered** — e.g.
+  `+9s` first reasoning, `+14s` next turn, `+26s` nmap result, `+31s`/`+36s` more. So Next.js
+  rewrites do NOT buffer SSE.
+- Brain is live (`BRAIN_TOKEN` set): the first `tool_call` every run is an `r` recall pulling prior
+  Juice Shop sessions.
+
+**Why the user saw "no streaming" — three findings (evidence above in the top banner):**
+1. **The run crashed.** Their task `c4e7c0b4` → `status: error`,
+   `"unhandled errors in a TaskGroup (1 sub-exception)"`, correlated with the `tools` server
+   `TypeError: 'NoneType' object is not callable`. A fast crash before visible events = blank UI.
+2. **Wrong default port** (`juice-shop:3001` vs in-net `3000`) → ~22s of nmap before the agent pivots.
+3. **~9s to first event + bursty** (non-streaming full completion per turn).
+
+How to reproduce the diagnosis quickly (no browser needed):
+```bash
+# POST through the proxy exactly like the browser, then timestamp each SSE line:
+TID=$(curl -s -X POST http://127.0.0.1:3000/api/tasks -H 'Content-Type: application/json' \
+  -d '{"target_url":"http://juice-shop:3000","goal":"Fetch homepage, report server header."}' \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['task_id'])")
+curl -s --max-time 45 -N "http://127.0.0.1:3000/api/tasks/$TID/stream" \
+  | while IFS= read -r l; do [ -n "$l" ] && printf '[%s] %s\n' "$(date +%H:%M:%S)" "${l:0:100}"; done
+# Check a crashed task's status:  curl -s http://127.0.0.1:8000/tasks/<id> | python3 -m json.tool
+```
+
+### ✅ 7. Apply + verify the streaming fixes; surface real errors; isolate the 429 — DONE 2026-06-02
+
+Applied the three fixes from milestone 6, then chased the run failures to their real (non-code)
+cause. All edits live in `agent/main.py` + `tools/server.py` + the web control panel.
+
+**Fixes applied (`agent/main.py`):**
+- **Done-status guard:** `tasks[task_id]["status"] = "done"` moved *inside* the `AsyncExitStack`
+  block and gated on `status == "running"`; the outer `except` only records an error if status is
+  still `"running"`. A teardown-race exception can no longer flip a finished run to `error`, and a
+  cleanly-reported in-loop error is never clobbered by the opaque TaskGroup wrapper.
+- **`_root_causes(exc)` helper (new):** recursively flattens anyio `ExceptionGroup`s to their leaf
+  exceptions; the `except` reports those instead of `"unhandled errors in a TaskGroup"`.
+- **try/except around `client.messages.create`:** catches `anthropic.APIError`, emits a clean
+  `reasoning` event (`"Claude API error: …"`) + sets the task result, and breaks — so API/billing/
+  rate-limit errors reach the console readable instead of wrapped by the MCP task groups.
+
+**Fix applied (`tools/server.py`):** `handle_sse` now wraps `connect_sse` in `try/except Exception`
+and returns `Response(204)`, so an SSE client disconnect is a clean close, not the
+`TypeError: 'NoneType' object is not callable` ASGI exception. (`except Exception` does not swallow
+`CancelledError`.) Added `from starlette.responses import Response`.
+
+**Fix applied (web):** default target `http://juice-shop:3001` → `:3000` in
+`agent-control-panel.tsx` (useState default + placeholder) and the cosmetic `mock-data.ts` fixtures.
+
+**Root-cause chain found (none were code bugs after the above):**
+1. Run silently → `error` on teardown → fixed by the done-status guard.
+2. `"unhandled errors in a TaskGroup"` was *masking* the real error → fixed by `_root_causes` +
+   the API-error try/except. Unwrapped, it read: **HTTP 400 "Your credit balance is too low."**
+3. User topped up credits → next failure was **HTTP 429 rate_limit_error: "would exceed your org's
+   rate limit of 30,000 input tokens per minute" (claude-sonnet-4-6)**, hit on **turn 2**. Driven
+   by the **brain `r` recall payload + 12 tool schemas** inflating the request past tier-1's 30k.
+
+**Verified:** with `BRAIN_TOKEN` commented out (brain disabled) + agent recreated, a heavier goal
+ran **4 reasoning turns / 7 paired tool_call+tool_result / clean `done`** in ~46s through the
+`:3000` proxy — no 429, no error. `py_compile` clean on both Python files. Streaming pipeline is
+sound; brain-on at tier-1 is what trips the 429.
+
+> **Container note:** `agent`/`tools`/`web` bind-mount their source; code changes are picked up by
+> `docker compose up -d <svc>` (recreate) or `restart`. Changing `.env` requires `up -d agent`
+> (recreate) to re-read env — `restart` alone does NOT reload env vars.
 
 ---
 
 ## Remaining work (priority order)
+
+### 0. (If you want brain back on) beat the tier-1 429 — only blocker to a brain-enabled run
+
+Brain is currently **disabled** (`.env` line 2 commented). A brain-enabled run streams fine but
+errors on turn 2 with a 429 because the recall payload + tool schemas exceed **30,000 input
+tokens/min** (Anthropic usage tier 1). Pick one:
+
+1. **Raise the usage tier** (add credits at console.anthropic.com → Billing). Zero code; simplest.
+2. **Cap the brain recall size** (`agent/main.py`) — trim the `r` tool result and/or older history
+   before re-sending so a turn stays well under 30k. Keeps brain on at tier-1.
+3. **Add 429 backoff/retry** around `client.messages.create` (respect `Retry-After`) so the agent
+   waits out the per-minute window instead of erroring. Slower but completes at tier-1.
+
+To re-enable brain: uncomment `.env` line 2, `docker compose up -d agent`.
+
+### 0b. (Optional, bigger) Stream Claude tokens
+
+In `run_agent`, switch to `client.messages.stream` so the first reasoning text appears within ~1s
+instead of arriving in a ~9s burst. Deferred this session (user chose core-fix-only). Removes the
+"frozen on running" feel; not required for correctness.
 
 ### ~~3. Verify the brain integration end-to-end~~ — ✅ DONE 2026-06-01 (see Completed milestones)
 
@@ -291,6 +477,18 @@ interface Finding {
 
 > If brain is enabled (step 3), persist confirmed findings to brain too (`s(target="episodic", …)`)
 > so they survive restarts and seed recall on future runs — the in-memory store does not.
+
+### 4b. Guard `target_url` + return a `result` on success (from 2026-06-03 diagnosis)
+
+The latest frontend run found nothing because its tool calls hit the tools MCP server (`127.0.0.1:9876`)
+instead of Juice Shop, yet it still reported `done`/`result: null`. Two small hardening fixes:
+- **Validate/normalize `target_url` in `create_task`** (`agent/main.py`): reject or flag a target that
+  resolves to the harness itself (the tools `:9876` or agent `:8000` ports, or bare `localhost`/
+  `127.0.0.1`), and **echo the resolved target back as the first stream event** so the operator can see
+  what's actually being attacked. This alone would have made the failure obvious immediately.
+- **Set `result` on the success path** (`main.py:343`): populate it with the agent's final assistant
+  text (or a short summary) so a `done` run isn't blank in `GET /tasks/{id}` and the console.
+This pairs naturally with the findings work in item 4.
 
 ### 5. Add file logging to the agent
 

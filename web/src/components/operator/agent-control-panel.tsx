@@ -11,7 +11,7 @@ import { useTask } from "@/lib/task-context";
 
 export function AgentControlPanel() {
   const { status, error, startTask, stopTask } = useTask();
-  const [target, setTarget] = React.useState("http://juice-shop:3001");
+  const [target, setTarget] = React.useState("http://juice-shop:3000");
   const [goal, setGoal] = React.useState(
     "Find and capture the flag. Look for SQL injection, authentication bypasses, and exposed sensitive data.",
   );
@@ -31,7 +31,7 @@ export function AgentControlPanel() {
         </label>
         <Input
           id="target-url"
-          placeholder="http://juice-shop:3001"
+          placeholder="http://juice-shop:3000"
           value={target}
           onChange={(e) => setTarget(e.target.value)}
           disabled={running}
