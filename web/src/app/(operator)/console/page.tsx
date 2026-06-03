@@ -14,7 +14,6 @@ import { ActivityFeed } from "@/components/operator/activity-feed";
 import { FindingsList } from "@/components/operator/findings-list";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { useTask } from "@/lib/task-context";
-import { mockFindings } from "@/lib/mock-data";
 import { cn } from "@/lib/utils";
 
 function StatCard({
@@ -39,10 +38,8 @@ function StatCard({
 }
 
 export default function ConsolePage() {
-  const { status, target, toolCallCount, events, findings: liveFindings } =
-    useTask();
+  const { status, target, toolCallCount, events, findings } = useTask();
   const recent = [...events].reverse().slice(0, 5);
-  const findings = liveFindings.length > 0 ? liveFindings : mockFindings;
 
   return (
     <div className="space-y-6">
