@@ -370,6 +370,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 }
             ]
 
+            last_assistant_text = ""
             for _turn in range(MAX_TURNS):
                 try:
                     response = await client.messages.create(
@@ -391,6 +392,8 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 tool_use_blocks = []
                 for block in response.content:
                     if block.type == "text":
+                        if block.text:
+                            last_assistant_text = block.text
                         event = json.dumps({"type": "reasoning", "content": block.text})
                         await queue.put(f"data: {event}\n\n")
                     elif block.type == "tool_use":
@@ -473,6 +476,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             # API error that broke out early).
             if tasks[task_id]["status"] == "running":
                 tasks[task_id]["status"] = "done"
+                tasks[task_id]["result"] = last_assistant_text or "Run completed."
 
     except Exception as exc:
         # Only record an error if the run didn't already reach a terminal state.
