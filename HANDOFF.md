@@ -1,6 +1,110 @@
 # Handoff: CTF Red-Team Agent Platform
 
-> **2026-06-03 (LATEST — session 2): FINDINGS PIPELINE MERGED + "NEVER FINISHING" BUG DIAGNOSED.**
+> **2026-06-04 (LATEST — session 2): BOTH 2026-06-04 FIXES IMPLEMENTED, CODE-REVIEWED, MERGED to
+> `master` (commit `3c43188`). Static checks pass; NO live end-to-end run yet. Your job: run it
+> end-to-end and iterate. Start here.**
+>
+> The two root causes from the 2026-06-04 (session 1) banner below — "findings never reach the UI"
+> and "run summary dropped" — are now **fixed in code**. Built in two parallel sub-agent worktrees,
+> reviewed with a high-effort `/code-review`, merged by hand into `master`, then the worktrees/branches
+> were removed.
+>
+> **What shipped (commit `3c43188`, 5 files):**
+> - **Fix 1 — serve persisted findings.** New `GET /tasks/{id}/findings` in `agent/main.py` (right after
+>   `get_task`, ~`:119`) reads `results/<id>/findings.jsonl`, falls back to in-memory
+>   `tasks[id]["findings"]`, 404s on unknown task. Frontend (`web/src/lib/task-context.tsx`): extracted a
+>   module-level `mapFinding()` (snake→camel) reused by both the SSE `finding` handler and a new hydrate
+>   step; on the SSE `done` event it `fetch`es the endpoint and merges by `id` (`mergeFindings()`), so a
+>   late/reconnecting console reconciles against disk. **Caveat:** this does NOT survive a *hard browser
+>   reload* — `taskId` is in-memory React state (not persisted), so after F5 there's no id to hydrate
+>   from. The original plan's `taskId`-keyed `useEffect` was REMOVED in review because it was dead (only
+>   fired at task start with zero findings). True reload-recovery still needs `taskId` persistence (see
+>   Next steps).
+> - **Fix 2 — show the run summary.** Backend: `run_agent` now tracks `ended_cleanly`; on a turn-cap exit
+>   (loop exhausted `MAX_TURNS`, not `end_turn`) it makes ONE tools-free Claude call to write a wrap-up and
+>   stores it as `result` (`main.py` ~`:508-530`). Frontend: `useTask()` exposes `result`; a shared
+>   `web/src/components/operator/run-summary-card.tsx` renders it on `/agent` and `/console` when
+>   `status === "idle"`; the terminal `done` system event now shows the summary instead of "Run complete."
+>
+> **Code-review caught + fixed a real bug before merge:** the turn-cap summary first appended a *second
+> consecutive `user` message* → Anthropic API requires alternating roles → **400, silently swallowed by
+> `except anthropic.APIError`** → the feature would have been dead on its main (mid-tool-use) path. Fixed:
+> the prompt is appended to the *trailing* `user` turn (as a text block alongside the tool_results), and
+> the summary call now passes `system=_build_system_prompt(brain_enabled)`.
+>
+> **Verified (static only):** `py_compile agent/main.py` ✅; `tsc --noEmit` ✅ and `eslint src` ✅ (run
+> inside the `web` container); new route registered + returns 404 for unknown ids (`openapi.json` +
+> `curl`). **NOT verified:** a real browser/SSE run producing live findings + a summary card; the
+> turn-cap summary path (needs a run that actually exhausts `MAX_TURNS=15`).
+>
+> **Stack state:** all 5 services were brought up this session (`docker compose up -d web` pulled up
+> `tools`+`agent` too); `agent` was restarted to load the new route. **Brain still DISABLED** (`.env`
+> line 2 commented). `ANTHROPIC_API_KEY` untouched. Browse `http://127.0.0.1:3000/agent`.
+>
+> **Next steps (for testing + iteration):**
+> 1. **Run it end-to-end.** `http://127.0.0.1:3000/agent` → target `http://juice-shop:3000`, goal
+>    *"Log in as admin via SQL injection."* Watch findings stream + verify a **Run summary** card appears
+>    at the end (and the summary text in the activity feed). Confirm `GET /api/tasks/<id>/findings` returns
+>    the same list as `results/<id>/findings.jsonl`.
+> 2. **Exercise the turn-cap path.** Give a broad/hard goal so the loop hits `MAX_TURNS=15` without
+>    `end_turn`; confirm the wrap-up summary is coherent (not a mid-task line) and that NO 400 occurs
+>    (tail `docker compose logs -f agent`). This is the path the review bug lived on — prove it works live.
+> 3. **(Optional) Real reload-recovery.** Persist `taskId` (e.g. `sessionStorage`) and rehydrate findings
+>    +status on mount, so a hard refresh restores the run. This is the only piece of "fix (a)" not yet
+>    delivered. The durable read endpoint already exists; only the client-side id persistence is missing.
+> 4. **(Deferred, bigger) SSE replay** — handoff fix (d): buffer events per task so a reconnecting stream
+>    replays. Addresses the root single-consumer-queue design (also Bug A in "Remaining work → 4").
+>
+> ---
+> **2026-06-04 (session 1): A REAL RUN SUCCEEDED — findings persist to disk but never reach the UI, and
+> no run summary is shown. Diagnosis only, no code changes. [Both root causes below are now FIXED — see
+> the session-2 banner above.]**
+>
+> Context: user reported "the agent found a flag, but no changes were made to findings and a final
+> summary was not created." Investigated the latest run's durable artifact + the full agent→SSE→
+> frontend path. (Container stdout logs were gone — the stack had been torn down — but
+> `results/<task_id>/findings.jsonl` survives and tells the story.)
+>
+> **What the run actually did (GOOD NEWS — the pipeline works):**
+> `results/21300cdb-3279-4450-b428-f1b52f3ac652/findings.jsonl` holds **7 findings, all persisted**,
+> **4 ground-truth VERIFIED** via the Juice Shop challenge API: Login Admin (`' OR 1=1--`, critical),
+> Login Bender, Login Jim, Login MC SafeSearch (real pw "Mr. N00dles"). 3 unconfirmed (Score Board,
+> SQLi rapper, Christmas Special). So `report_finding` + the verifier mechanic **work end-to-end** and
+> persist correctly. NOTE: `captured_flag` is `null` on every finding — it *solved challenges* (verified
+> via `/api/Challenges`), it did not record a literal flag string. "Found a flag" = solved challenges.
+>
+> **Prior open items now RESOLVED by recent commits (verified in current code):**
+> - Fix #1 (mock-data fallback) — **DONE.** `findings/page.tsx` and `console/page.tsx` now read
+>   `useTask().findings` directly, no `mockFindings` fallback (commit "Remove mock findings fallback…").
+> - "`result` never set on success" (old 2026-06-03 session-1 banner) — **DONE.** `main.py:487` now sets
+>   `result = last_assistant_text or "Run completed."` (commit "Store agent's last assistant text…").
+>
+> **NEW root causes for "findings UI empty + no summary" (code-traced, not yet fixed):**
+> 1. **Findings can't be re-loaded and a late console sees nothing.** The findings array is *ephemeral
+>    React state* fed only by live SSE `finding` events (`task-context.tsx:191`). There is **no
+>    `GET …/findings` endpoint** — the agent persists `findings.jsonl` but exposes no read path, and the
+>    client never hydrates from the server. Worse, the SSE queue is a **single `asyncio.Queue`,
+>    single-consumer, non-replaying** (`main.py:303`): events drain once. A page reload, a reconnect, or
+>    opening the console *after* findings were emitted → those events are gone → empty findings page even
+>    though 7 are on disk. This is the most likely cause of "no changes were made to findings."
+> 2. **The run summary is dropped on BOTH ends.** Backend: the loop (`main.py:382`, `MAX_TURNS=15`) ends
+>    on `end_turn` *or* by exhausting the turn cap; on cap-exhaustion `result` = the last text block
+>    (often a mid-task "let me try next…", not a wrap-up) and there's **no post-loop "write a summary"
+>    step.** Frontend: the `done` handler **discards `parsed.result` on success** — it only renders
+>    "Run complete." and uses `result` solely on the error path (`task-context.tsx:124-135`). So even a
+>    good summary never reaches the UI.
+>
+> **Proposed fixes (NOT applied; priority order):**
+> (a) add `GET /tasks/{id}/findings` (read `findings.jsonl`) + hydrate `task-context` on mount/`done`
+>     — fixes the empty findings page; (b) render `result` as the run summary on the success path, not
+>     just on error; (c) backend: if the loop hit the turn cap, do one final summary call and store it
+>     as `result`; (d) optional: buffer SSE events server-side so a reconnecting console replays the run.
+> Note: this overlaps Bug A in "Remaining work → 4" (reconnect to a dead queue) — the same
+> single-consumer-queue design is behind both symptoms; consider fixing the stream model once.
+> Stack state otherwise unchanged (brain disabled, `.env` line 2 commented).
+>
+> ---
+> **2026-06-03 (session 2): FINDINGS PIPELINE MERGED + "NEVER FINISHING" BUG DIAGNOSED.**
 > The findings-verification mechanic (worktree branch) was merged into `master`. The prior code-review
 > findings (Fix #1–#3 from the previous session) are **still unresolved**. Additionally, a new
 > symptom is confirmed: **the frontend shows the agent as permanently "running" — the UI timer never
@@ -629,6 +733,22 @@ instead of Juice Shop, yet it still reported `done`/`result: null`. Two small ha
 - **Set `result` on the success path** (`main.py:343`): populate it with the agent's final assistant
   text (or a short summary) so a `done` run isn't blank in `GET /tasks/{id}` and the console.
 This pairs naturally with the findings work in item 4.
+
+> **Update 2026-06-04:** the "set `result` on success" half is **DONE** — `main.py:487` now stores
+> `result = last_assistant_text or "Run completed."`. The `target_url` guard half is **still open**.
+
+### 4c. Serve persisted findings + show the run summary — ✅ DONE 2026-06-04 (session 2, commit `3c43188`)
+
+**Implemented, code-reviewed, merged — see the top banner.** All three core pieces shipped:
+- ✅ **`GET /tasks/{id}/findings`** (`agent/main.py`, reads `findings.jsonl` w/ in-memory fallback) +
+  frontend hydrate-and-merge-by-id on the `done` event (`task-context.tsx`, `mapFinding`/`mergeFindings`).
+- ✅ **Render the run summary on success** — `useTask()` exposes `result`; shared `RunSummaryCard` on
+  `/agent` + `/console`; `done` event surfaces the summary text.
+- ✅ **Backend summary on turn-cap** — `run_agent` tracks `ended_cleanly` and does one tools-free
+  summarize call on cap-exit (review fixed a consecutive-`user`-message 400 in this path).
+- ⬜ **Still open:** (1) hard-reload recovery needs `taskId` persistence (the read endpoint exists; only
+  client-side id persistence is missing); (2) **optional** SSE event buffering/replay per task — root
+  single-consumer-queue design, also Bug A in item 4. **NOT yet run live end-to-end** — top next step.
 
 ### 5. Add file logging to the agent
 
