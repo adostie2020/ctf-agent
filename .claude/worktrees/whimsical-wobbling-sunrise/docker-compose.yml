@@ -1,0 +1,82 @@
+# docker-compose.yml - CTF attack/defense platform
+# Burp Suite agent, Next.js frontend, and vulnerable target services
+
+services:
+  tools:
+    build:
+      context: ./tools
+      dockerfile: Dockerfile
+    container_name: tools
+    ports:
+      - "9876:9876"
+    networks:
+      - security-net
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    container_name: agent
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./agent:/app
+    depends_on:
+      - tools
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # Brain persistent memory (optional). If unset the agent runs tools-only.
+      # Easiest: set BRAIN_TOKEN to the static Bearer from the Brain portal.
+      # Alternatively set all three KEYCLOAK_* vars (client_credentials grant).
+      - BRAIN_TOKEN=${BRAIN_TOKEN:-}
+      - KEYCLOAK_TOKEN_URL=${KEYCLOAK_TOKEN_URL:-}
+      - KEYCLOAK_CLIENT_ID=${KEYCLOAK_CLIENT_ID:-}
+      - KEYCLOAK_CLIENT_SECRET=${KEYCLOAK_CLIENT_SECRET:-}
+      - BRAIN_URL=${BRAIN_URL:-https://brain.amnesia-labs.com/mcp}
+      - BRAIN_NAMESPACE=${BRAIN_NAMESPACE:-ctf-agent}
+    networks:
+      - security-net
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  web:
+    image: node:22-alpine
+    container_name: web
+    working_dir: /app
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./web:/app
+      # Keep node_modules INSIDE the container. The host web/node_modules lives
+      # on the /mnt/c 9p mount and gets cross-contaminated by Windows-host
+      # installs (win32 swc binaries mixed with linux ones), which makes
+      # Turbopack panic ("Next.js package not found") and crawl. This anonymous
+      # volume masks the bind mount at /app/node_modules so the container's own
+      # clean Linux install is used.
+      - /app/node_modules
+    depends_on:
+      - agent
+    environment:
+      - AGENT_URL=http://agent:8000
+    networks:
+      - security-net
+    command: sh -c "npm install && npm run dev"
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop
+    ports:
+      - "3001:3000"
+    networks:
+      - security-net
+
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa
+    ports:
+      - "8081:80"
+    networks:
+      - security-net
+
+networks:
+  security-net:
+    driver: bridge
