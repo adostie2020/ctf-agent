@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/card";
 import { ActivityFeed } from "@/components/operator/activity-feed";
 import { FindingsList } from "@/components/operator/findings-list";
+import { RunSummaryCard } from "@/components/operator/run-summary-card";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { useTask } from "@/lib/task-context";
 import { cn } from "@/lib/utils";
@@ -38,7 +39,7 @@ function StatCard({
 }
 
 export default function ConsolePage() {
-  const { status, target, toolCallCount, events, findings } = useTask();
+  const { status, target, toolCallCount, events, findings, result } = useTask();
   const recent = [...events].reverse().slice(0, 5);
 
   return (
@@ -86,6 +87,8 @@ export default function ConsolePage() {
           </CardContent>
         </Card>
       </div>
+
+      <RunSummaryCard status={status} result={result} />
     </div>
   );
 }

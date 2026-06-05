@@ -118,6 +118,27 @@ async def get_task(task_id: str) -> TaskStatus:
     return TaskStatus(task_id=task_id, status=t["status"], result=t["result"])
 
 
+@app.get("/tasks/{task_id}/findings")
+async def get_findings(task_id: str) -> list[dict]:
+    # Durable source of truth: results/<task_id>/findings.jsonl; fall back to in-memory.
+    path = os.path.join(RESULTS_DIR, task_id, "findings.jsonl")
+    findings: list[dict] = []
+    if os.path.exists(path):
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        findings.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+    elif task_id in tasks:
+        findings = tasks[task_id]["findings"]
+    else:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return findings
+
+
 @app.get("/tasks/{task_id}/stream")
 async def stream_task(task_id: str) -> StreamingResponse:
     if task_id not in tasks:
@@ -379,6 +400,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             ]
 
             last_assistant_text = ""
+            ended_cleanly = False
             for _turn in range(MAX_TURNS):
                 try:
                     response = await client.messages.create(
@@ -420,6 +442,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                 messages.append({"role": "assistant", "content": response.content})
 
                 if response.stop_reason == "end_turn":
+                    ended_cleanly = True
                     break
 
                 # Execute tool calls and collect results
@@ -483,8 +506,44 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             # Don't overwrite a terminal state already set in the loop (e.g. an
             # API error that broke out early).
             if tasks[task_id]["status"] == "running":
+                summary = last_assistant_text or "Run completed."
+                if not ended_cleanly:
+                    try:
+                        prompt = (
+                            "You've reached the step limit. Summarize what you accomplished, "
+                            "what you found, and what remains — concise, for the operator."
+                        )
+                        # The turn-cap is only ever reached after a tool-use turn, so
+                        # messages already ends with a user(tool_results) message.
+                        # The Anthropic API requires alternating roles, so append the
+                        # prompt to that trailing user turn rather than adding a second
+                        # consecutive user message (which would 400).
+                        if messages and messages[-1]["role"] == "user":
+                            content = messages[-1]["content"]
+                            if isinstance(content, list):
+                                content.append({"type": "text", "text": prompt})
+                            else:
+                                messages[-1]["content"] = [
+                                    {"type": "text", "text": str(content)},
+                                    {"type": "text", "text": prompt},
+                                ]
+                        else:
+                            messages.append({"role": "user", "content": prompt})
+                        resp = await client.messages.create(
+                            model="claude-sonnet-4-6",
+                            max_tokens=1024,
+                            system=_build_system_prompt(brain_enabled),
+                            messages=messages,
+                        )
+                        text = "".join(
+                            b.text for b in resp.content if b.type == "text"
+                        ).strip()
+                        if text:
+                            summary = text
+                    except anthropic.APIError:
+                        pass  # keep last_assistant_text fallback
                 tasks[task_id]["status"] = "done"
-                tasks[task_id]["result"] = last_assistant_text or "Run completed."
+                tasks[task_id]["result"] = summary
 
     except Exception as exc:
         # Only record an error if the run didn't already reach a terminal state.

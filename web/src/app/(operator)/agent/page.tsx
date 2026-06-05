@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/card";
 import { AgentControlPanel } from "@/components/operator/agent-control-panel";
 import { LiveStream } from "@/components/operator/live-stream";
+import { RunSummaryCard } from "@/components/operator/run-summary-card";
 import { StatusBadge } from "@/components/operator/status-badge";
 import { useTask } from "@/lib/task-context";
 import { cn } from "@/lib/utils";
@@ -42,7 +43,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export default function AgentPage() {
-  const { status, target, events, toolCallCount, startedAt } = useTask();
+  const { status, target, events, toolCallCount, startedAt, result } = useTask();
   const running = status === "running";
   const elapsed = useElapsed(startedAt, running);
 
@@ -81,6 +82,8 @@ export default function AgentPage() {
               <Stat label="Events" value={String(events.length)} />
             </CardContent>
           </Card>
+
+          <RunSummaryCard status={status} result={result} />
         </div>
 
         <Card className="flex flex-col">

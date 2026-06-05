@@ -22,6 +22,8 @@ interface TaskState {
   startedAt: string | null;
   /** Error message when status === "error". */
   error: string | null;
+  /** Final run summary from the agent, or null when none yet. */
+  result: string | null;
   startTask: (target: string, goal: string) => Promise<void>;
   stopTask: () => void;
 }
@@ -36,6 +38,7 @@ const TaskContext = React.createContext<TaskState>({
   toolCallCount: 0,
   startedAt: null,
   error: null,
+  result: null,
   startTask: async () => {},
   stopTask: () => {},
 });
@@ -48,6 +51,44 @@ function makeEvent(partial: Omit<ActivityEvent, "id" | "ts">): ActivityEvent {
   return { id: crypto.randomUUID(), ts: new Date().toISOString(), ...partial };
 }
 
+/** Map a raw snake_case finding dict (SSE payload or persisted JSON) to a Finding. */
+function mapFinding(parsed: Record<string, unknown>): Finding {
+  const rawVerification = parsed.verification as
+    | Record<string, unknown>
+    | undefined;
+  const verification: FindingVerification | undefined = rawVerification
+    ? {
+        status:
+          (rawVerification.status as FindingVerification["status"]) ??
+          "unverifiable",
+        challengeKey: rawVerification.challenge_key as string | undefined,
+        challengeName: rawVerification.challenge_name as string | undefined,
+        category: rawVerification.category as string | undefined,
+        difficulty: rawVerification.difficulty as number | undefined,
+        checkedAt: rawVerification.checked_at as string | undefined,
+        note: rawVerification.note as string | undefined,
+      }
+    : undefined;
+  return {
+    id: (parsed.id as string) ?? crypto.randomUUID(),
+    title: (parsed.title as string) ?? "Untitled finding",
+    severity: (parsed.severity as Finding["severity"]) ?? "info",
+    target: (parsed.target as string) ?? "",
+    detail: (parsed.detail as string) ?? "",
+    capturedFlag: (parsed.captured_flag as string) || undefined,
+    verification,
+    ts: (parsed.ts as string) ?? new Date().toISOString(),
+  };
+}
+
+/** Merge findings by `id`, overlaying `incoming` onto `prev` (insertion order preserved). */
+function mergeFindings(prev: Finding[], incoming: Finding[]): Finding[] {
+  const byId = new Map<string, Finding>();
+  for (const f of prev) byId.set(f.id, f);
+  for (const f of incoming) byId.set(f.id, f);
+  return Array.from(byId.values());
+}
+
 export function TaskProvider({ children }: { children: React.ReactNode }) {
   const [taskId, setTaskId] = React.useState<string | null>(null);
   const [status, setStatus] = React.useState<AgentStatus>("idle");
@@ -58,6 +99,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
   const [toolCallCount, setToolCallCount] = React.useState(0);
   const [startedAt, setStartedAt] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [result, setResult] = React.useState<string | null>(null);
   const esRef = React.useRef<EventSource | null>(null);
 
   const stopTask = React.useCallback(() => {
@@ -75,6 +117,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
       esRef.current?.close();
       esRef.current = null;
       setError(null);
+      setResult(null);
       setToolCallCount(0);
       setFindings([]);
       setTarget(targetUrl);
@@ -118,12 +161,27 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
 
         if (type === "done") {
           const doneStatus = (parsed.status as string) ?? "done";
+          const summary = (parsed.result as string) ?? null;
           if (doneStatus === "error") {
             setStatus("error");
-            setError((parsed.result as string) ?? "Agent run failed");
+            setError(summary ?? "Agent run failed");
           } else {
             setStatus("idle");
+            setResult(summary);
           }
+          // Best-effort hydrate from the durable findings store, merging by id so
+          // we don't duplicate findings already streamed live.
+          void (async () => {
+            try {
+              const res = await fetch(`/api/tasks/${id}/findings`);
+              if (!res.ok) return;
+              const raw = (await res.json()) as Record<string, unknown>[];
+              const mapped = raw.map(mapFinding);
+              setFindings((prev) => mergeFindings(prev, mapped));
+            } catch {
+              // best-effort
+            }
+          })();
           setEvents((prev) => [
             ...prev,
             makeEvent({
@@ -131,7 +189,9 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
               text:
                 doneStatus === "error"
                   ? `Run ended with error: ${parsed.result ?? "unknown"}`
-                  : "Run complete.",
+                  : summary && summary.trim()
+                    ? summary
+                    : "Run complete.",
             }),
           ]);
           es.close();
@@ -161,33 +221,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (type === "finding") {
-          const rawVerification = parsed.verification as
-            | Record<string, unknown>
-            | undefined;
-          const verification: FindingVerification | undefined = rawVerification
-            ? {
-                status:
-                  (rawVerification.status as FindingVerification["status"]) ??
-                  "unverifiable",
-                challengeKey: rawVerification.challenge_key as string | undefined,
-                challengeName: rawVerification.challenge_name as string | undefined,
-                category: rawVerification.category as string | undefined,
-                difficulty: rawVerification.difficulty as number | undefined,
-                checkedAt: rawVerification.checked_at as string | undefined,
-                note: rawVerification.note as string | undefined,
-              }
-            : undefined;
-          const finding: Finding = {
-            id: (parsed.id as string) ?? crypto.randomUUID(),
-            title: (parsed.title as string) ?? "Untitled finding",
-            severity:
-              (parsed.severity as Finding["severity"]) ?? "info",
-            target: (parsed.target as string) ?? "",
-            detail: (parsed.detail as string) ?? "",
-            capturedFlag: (parsed.captured_flag as string) || undefined,
-            verification,
-            ts: (parsed.ts as string) ?? new Date().toISOString(),
-          };
+          const finding = mapFinding(parsed);
           setFindings((prev) => [...prev, finding]);
           return;
         }
@@ -246,6 +280,7 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
         toolCallCount,
         startedAt,
         error,
+        result,
         startTask,
         stopTask,
       }}
