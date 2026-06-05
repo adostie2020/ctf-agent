@@ -112,5 +112,5 @@ Set `ANTHROPIC_API_KEY` in your environment (or a `.env` file at the repo root) 
 
 ### Runtime data directories
 
-- `logs/` — agent/run logs (currently empty; wire up file logging when needed).
-- `results/` — scan/test output artifacts (currently empty).
+- `logs/` — per-run agent logs, one subdir per task: `logs/<task_id>/run.log` (human-readable timeline) and `logs/<task_id>/events.jsonl` (full structured stream events). Controlled by `LOGS_DIR` (default `/app/logs`, bind-mounted to repo-root `logs/`). The same events also go to stdout, so `docker compose logs agent` shows the live timeline.
+- `results/` — scan/test output artifacts (`results/<task_id>/findings.jsonl`).

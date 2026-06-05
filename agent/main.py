@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -31,6 +32,17 @@ MAX_TURNS = 15
 
 # Where verified/reported findings are persisted (one JSON line per finding).
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "/app/results")
+
+# Where per-run logs are written (logs/<task_id>/run.log + events.jsonl).
+LOGS_DIR = os.environ.get("LOGS_DIR", "/app/logs")
+
+# Send the module logger to stdout so `docker compose logs agent` is useful;
+# per-run file handlers are attached on top of this in RunLog.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+log = logging.getLogger("agent")
 
 # In-memory task store: task_id -> {status, result, queue, findings}
 tasks: dict[str, dict] = {}
@@ -268,6 +280,81 @@ def _root_causes(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
+def _summarize(event: dict) -> str:
+    """One-line, truncated summary of an event for the human-readable run log.
+
+    The full, untruncated event is kept in events.jsonl; this is just for the
+    timeline view, so tool output and reasoning are clipped to stay readable.
+    """
+    etype = event.get("type", "?")
+    if etype == "reasoning":
+        body = (event.get("content") or "").replace("\n", " ")
+    elif etype == "tool_call":
+        body = f"{event.get('name')} {json.dumps(event.get('input', {}))}"
+    elif etype == "tool_result":
+        flag = " ERROR" if event.get("is_error") else ""
+        body = f"id={event.get('id')}{flag} {(event.get('content') or '').replace(chr(10), ' ')}"
+    elif etype == "finding":
+        v = event.get("verification") or {}
+        body = f"{event.get('severity')} '{event.get('title')}' verdict={v.get('status')}"
+    else:
+        body = json.dumps(event)
+    if len(body) > 500:
+        body = body[:500] + "…"
+    return body
+
+
+class RunLog:
+    """Per-task logger: a human-readable run.log plus a structured events.jsonl
+    under LOGS_DIR/<task_id>/, and propagation to the module logger (stdout).
+
+    Best-effort throughout — logging must never break or slow down a run, so
+    every filesystem touch is guarded.
+    """
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        self.dir = os.path.join(LOGS_DIR, task_id)
+        self.logger = logging.getLogger(f"agent.run.{task_id}")
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = True  # also bubble to the root logger -> stdout
+        self._handler: logging.Handler | None = None
+        try:
+            os.makedirs(self.dir, exist_ok=True)
+            handler = logging.FileHandler(os.path.join(self.dir, "run.log"))
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+            )
+            self.logger.addHandler(handler)
+            self._handler = handler
+        except Exception:
+            pass
+
+    def info(self, msg: str, *args: object) -> None:
+        try:
+            self.logger.info(msg, *args)
+        except Exception:
+            pass
+
+    def event(self, event: dict) -> None:
+        """Record one streamed event: full JSON to events.jsonl, summary to run.log."""
+        try:
+            with open(os.path.join(self.dir, "events.jsonl"), "a") as fh:
+                fh.write(json.dumps(event) + "\n")
+        except Exception:
+            pass
+        self.info("event[%s] %s", event.get("type", "?"), _summarize(event))
+
+    def close(self) -> None:
+        if self._handler is not None:
+            try:
+                self.logger.removeHandler(self._handler)
+                self._handler.close()
+            except Exception:
+                pass
+            self._handler = None
+
+
 def _persist_finding(task_id: str, finding: dict) -> None:
     """Append a finding to results/<task_id>/findings.jsonl. Best-effort."""
     try:
@@ -290,7 +377,7 @@ async def _catalog_text(verifier) -> str:
 
 
 async def _handle_report_finding(
-    task_id: str, target_url: str, verifier, args: dict, queue: asyncio.Queue
+    task_id: str, target_url: str, verifier, args: dict, emit
 ) -> str:
     """Build, verify, emit, and persist a reported finding. Returns the verdict text."""
     finding = {
@@ -307,7 +394,7 @@ async def _handle_report_finding(
     result = await verifier.verify(args)
     finding["verification"] = result.to_dict()
 
-    await queue.put(f"data: {json.dumps(finding)}\n\n")
+    await emit(finding)
     tasks[task_id].setdefault("findings", []).append(finding)
     _persist_finding(task_id, finding)
 
@@ -325,12 +412,20 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
     tasks[task_id]["queue"] = queue
     tasks[task_id]["status"] = "running"
 
+    run_log = RunLog(task_id)
+    run_log.info("run start target=%s goal=%s", target_url, goal)
+
     # Pick a ground-truth verifier for this target (Juice Shop challenge API,
     # otherwise a flag-capture fallback).
     verifier = select_verifier(target_url)
 
+    async def emit(event: dict) -> None:
+        """Log a streamed event to the run log and push it to the SSE queue."""
+        run_log.event(event)
+        await queue.put(f"data: {json.dumps(event)}\n\n")
+
     async def emit_system(text: str) -> None:
-        await queue.put(f"data: {json.dumps({'type': 'reasoning', 'content': text})}\n\n")
+        await emit({"type": "reasoning", "content": text})
 
     try:
         async with AsyncExitStack() as stack:
@@ -414,6 +509,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                     # Surface the real Claude API error (e.g. credit balance,
                     # rate limit) before it propagates into the MCP task groups
                     # and gets wrapped as an opaque "TaskGroup" ExceptionGroup.
+                    run_log.info("claude api error on turn %d: %s", _turn, api_exc)
                     await emit_system(f"Claude API error: {api_exc}")
                     tasks[task_id]["status"] = "error"
                     tasks[task_id]["result"] = str(api_exc)
@@ -424,11 +520,10 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                     if block.type == "text":
                         if block.text:
                             last_assistant_text = block.text
-                        event = json.dumps({"type": "reasoning", "content": block.text})
-                        await queue.put(f"data: {event}\n\n")
+                        await emit({"type": "reasoning", "content": block.text})
                     elif block.type == "tool_use":
                         tool_use_blocks.append(block)
-                        event = json.dumps(
+                        await emit(
                             {
                                 "type": "tool_call",
                                 "id": block.id,
@@ -436,7 +531,6 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                                 "input": block.input,
                             }
                         )
-                        await queue.put(f"data: {event}\n\n")
 
                 # Append the full assistant message (preserves all content blocks)
                 messages.append({"role": "assistant", "content": response.content})
@@ -456,7 +550,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                         try:
                             if block.name == "report_finding":
                                 result_content = await _handle_report_finding(
-                                    task_id, target_url, verifier, block.input, queue
+                                    task_id, target_url, verifier, block.input, emit
                                 )
                             else:  # list_known_vulnerabilities
                                 result_content = await _catalog_text(verifier)
@@ -478,7 +572,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
 
                     # Stream the tool result back to the operator console so the
                     # call and its output are paired by id.
-                    result_event = json.dumps(
+                    await emit(
                         {
                             "type": "tool_result",
                             "id": block.id,
@@ -486,7 +580,6 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                             "is_error": is_error,
                         }
                     )
-                    await queue.put(f"data: {result_event}\n\n")
 
                     tool_results.append(
                         {
@@ -557,8 +650,16 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             message = "; ".join(f"{type(e).__name__}: {e}" for e in leaves) or str(exc)
             tasks[task_id]["status"] = "error"
             tasks[task_id]["result"] = message
+        run_log.info("run exception: %s", exc)
 
     finally:
+        run_log.info(
+            "run end status=%s findings=%d result=%s",
+            tasks[task_id]["status"],
+            len(tasks[task_id].get("findings", [])),
+            (tasks[task_id].get("result") or "")[:500],
+        )
+        run_log.close()
         await queue.put(None)
 
 

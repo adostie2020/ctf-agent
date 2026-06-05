@@ -23,6 +23,8 @@ services:
       - ./agent:/app
       # Persist findings to the repo-root results/ dir (results/<task_id>/findings.jsonl).
       - ./results:/app/results
+      # Persist per-run logs to the repo-root logs/ dir (logs/<task_id>/run.log + events.jsonl).
+      - ./logs:/app/logs
     depends_on:
       - tools
     environment:
