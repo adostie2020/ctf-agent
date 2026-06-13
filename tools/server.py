@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 
 import httpx
 from mcp.server import Server
@@ -48,8 +49,16 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="ffuf",
             description=(
-                "Fuzz URLs, directories, parameters, or headers. "
-                "Place FUZZ keyword in the URL. Defaults to dirb common.txt wordlist."
+                "Fuzz URLs, directories, parameters, or headers. Put the FUZZ "
+                "keyword in the URL (e.g. http://target/FUZZ). Autocalibration (-ac) "
+                "and a -maxtime budget are applied by default. Pitfall: SPA targets "
+                "(e.g. Juice Shop) return 200 with identical HTML for almost every "
+                "path -- -ac filters this automatically, but if results look noisy, "
+                "add -fs <size> / -fc <code> / -mc <codes> via extra_args. Installed "
+                "wordlists: /usr/share/dirb/wordlists/common.txt (small, default), "
+                "and lists under /usr/share/seclists/Discovery/Web-Content/ such as "
+                "common.txt, raft-small-files.txt, and quickhits.txt. Large lists are "
+                "fine -- the timeout budget bounds the run and returns partial results."
             ),
             inputSchema={
                 "type": "object",
@@ -63,6 +72,11 @@ async def list_tools() -> list[Tool]:
                         "default": "/usr/share/dirb/wordlists/common.txt",
                     },
                     "method": {"type": "string", "default": "GET"},
+                    "timeout": {
+                        "type": "integer",
+                        "default": 60,
+                        "description": "Max seconds ffuf runs (-maxtime). Run returns partial results when hit.",
+                    },
                     "extra_args": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -188,31 +202,71 @@ async def _ffuf(args: dict) -> str:
     url = args["url"]
     wordlist = args.get("wordlist", "/usr/share/dirb/wordlists/common.txt")
     method = args.get("method", "GET")
+    timeout = int(args.get("timeout", 60))
     extra = args.get("extra_args", [])
 
-    cmd = ["ffuf", "-u", url, "-w", wordlist, "-X", method, "-json"] + extra
+    # Defaults first, extra_args last: ffuf is last-wins on duplicate flags, so the
+    # agent can deliberately override -ac / -maxtime / etc. The wall-clock backstop
+    # and the time-bounded banner contain mistakes.
+    cmd = ["ffuf", "-u", url, "-w", wordlist, "-X", method, "-json",
+           "-ac", "-maxtime", str(timeout)] + extra
+    backstop = timeout + 15
+
+    start = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-        raw = stdout.decode(errors="replace")
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=backstop)
     except asyncio.TimeoutError:
-        return "[ffuf timeout after 120s]"
+        # ffuf ignored its own -maxtime; kill the child so it doesn't orphan.
+        proc.kill()
+        await proc.wait()
+        return (f"⚠ ffuf killed at backstop ({backstop}s) — it ignored -maxtime. "
+                f"Narrow scope or lower `timeout`.")
     except Exception as exc:
         return f"[ffuf error: {exc}]"
 
-    try:
-        data = json.loads(raw)
-        results = data.get("results", [])
-        if not results:
-            return "No results found."
-        lines = [f"{r['status']} {r['length']}B  {r['url']}" for r in results]
-        return f"Found {len(results)} result(s):\n" + "\n".join(lines[:100])
-    except (json.JSONDecodeError, KeyError):
-        return raw[:MAX_OUTPUT]
+    elapsed = time.monotonic() - start
+    raw = stdout.decode(errors="replace")
+    err = stderr.decode(errors="replace").strip()
+
+    # Surface stderr on failure instead of a misleading "No results found." This is
+    # what was missing when a bad wordlist made ffuf print usage text.
+    if proc.returncode != 0:
+        return f"ffuf error (exit {proc.returncode}): {err[:500] or raw[:500]}"
+
+    # ffuf -json streams newline-delimited JSON: one object per match on stdout
+    # (not a single {"results": [...]} document). Parse it line by line.
+    results = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and "url" in obj:
+            results.append(obj)
+
+    # ffuf's JSON doesn't cleanly flag a -maxtime stop, so infer it from elapsed.
+    banner = ""
+    if elapsed >= timeout - 2:
+        banner = (f"⚠ Scan time-bounded at {timeout}s — results may be incomplete. "
+                  f"Narrow the path/wordlist or raise `timeout` to go deeper.\n")
+
+    if not results:
+        # No parseable matches. Surface raw output if any (unexpected format) so we
+        # don't hide a real signal behind a flat "No results found."
+        if raw.strip():
+            return banner + raw[:MAX_OUTPUT]
+        return banner + f"No results found. (elapsed {elapsed:.0f}s)"
+    lines = [f"{r['status']} {r['length']}B  {r['url']}" for r in results]
+    head = f"Found {len(results)} result(s) in {elapsed:.0f}s:\n"
+    return banner + head + "\n".join(lines[:100])
 
 
 async def _nmap(args: dict) -> str:
