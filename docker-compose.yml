@@ -70,6 +70,21 @@ services:
     # edits (recreate the container) since there's no hot reload.
     command: sh -c "npm install && npm run build && npm start"
 
+  testnextjs:
+    build:
+      context: /mnt/c/Users/adost/jwt-auth/testnextjs
+      dockerfile: Dockerfile
+    container_name: testnextjs
+    ports:
+      - "3002:3000"
+    networks:
+      - security-net
+    # The image's CMD is `npm start` -> `next dev`, which compiles each route
+    # on first request (~30s/route) and makes the target unusable as an agent
+    # surface. The Dockerfile already runs `npm run build`, so serve the
+    # precompiled .next via `next start` for millisecond responses.
+    command: npx next start -H 0.0.0.0 -p 3000
+
   juice-shop:
     image: bkimminich/juice-shop:latest
     container_name: juice-shop
