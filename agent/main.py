@@ -17,6 +17,7 @@ from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel
 
+from compression import ingest_tool_output
 from verification import select_verifier
 
 app = FastAPI(title="CTF Red-Team Agent")
@@ -162,7 +163,13 @@ async def stream_task(task_id: str) -> StreamingResponse:
             await asyncio.sleep(0.05)
         queue: asyncio.Queue = tasks[task_id]["queue"]
         while True:
-            item = await queue.get()
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=15.0)
+            except asyncio.TimeoutError:
+                # Keep-alive ping: prevents proxy/browser idle timeouts during
+                # long tool calls (e.g. ffuf takes 120 s with zero SSE output).
+                yield ": keep-alive\n\n"
+                continue
             if item is None:
                 status = tasks[task_id]["status"]
                 result = tasks[task_id].get("result")
@@ -267,6 +274,51 @@ def _build_system_prompt(brain_enabled: bool) -> str:
         "- At the end of the task, call ss(action=\"save\", key_decisions=[...]) "
         "to record what you learned."
     )
+
+
+def _system_blocks(brain_enabled: bool) -> list[dict]:
+    """Wrap the system prompt in a single cache_control'd text block.
+
+    Render order is tools -> system -> messages, so one breakpoint on the system
+    block caches the stable per-run prefix (tools + system) while the growing
+    `messages` stay uncached. Cost/latency lever only — cached tokens are still
+    transmitted, so this is NOT the ITPM fix (that's output capping + compression).
+    """
+    return [
+        {
+            "type": "text",
+            "text": _build_system_prompt(brain_enabled),
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+
+async def _create_with_backoff(client, emit, *, max_retries: int = 4, **kwargs):
+    """Call client.messages.create, pausing on a rate limit instead of failing.
+
+    The SDK client already auto-retries 429/5xx (max_retries on the client). This
+    adds an explicit outer layer that honors the server's `retry-after` and emits a
+    reasoning event, so a transient ITPM spike pauses — rather than kills — a run.
+
+    RateLimitError subclasses APIError, so it's caught here (before reaching the
+    call site's generic `except anthropic.APIError`). After `max_retries` backoffs
+    it re-raises, and a genuinely stuck run then surfaces as an API error as before.
+    """
+    for attempt in range(max_retries + 1):
+        try:
+            return await client.messages.create(**kwargs)
+        except anthropic.RateLimitError as exc:
+            if attempt >= max_retries:
+                raise
+            try:
+                retry_after = int(exc.response.headers.get("retry-after", "30"))
+            except (AttributeError, ValueError, TypeError):
+                retry_after = 30
+            delay = min(retry_after, 60)
+            await emit(
+                {"type": "reasoning", "content": f"Rate limited; backing off {delay}s…"}
+            )
+            await asyncio.sleep(delay)
 
 
 def _root_causes(exc: BaseException) -> list[BaseException]:
@@ -474,7 +526,9 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             # Built-in findings tools handled locally (not via any MCP session).
             anthropic_tools += BUILTIN_TOOLS
 
-            client = anthropic.AsyncAnthropic()
+            # Raised retry budget: the SDK auto-retries 429/5xx with exponential
+            # backoff; _create_with_backoff adds an explicit retry-after-aware layer.
+            client = anthropic.AsyncAnthropic(max_retries=5)
 
             messages: list[dict] = [
                 {
@@ -498,10 +552,12 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             ended_cleanly = False
             for _turn in range(MAX_TURNS):
                 try:
-                    response = await client.messages.create(
+                    response = await _create_with_backoff(
+                        client,
+                        emit,
                         model="claude-sonnet-4-6",
                         max_tokens=4096,
-                        system=_build_system_prompt(brain_enabled),
+                        system=_system_blocks(brain_enabled),
                         messages=messages,
                         tools=anthropic_tools,
                     )
@@ -566,6 +622,19 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                                 if mcp_result.content
                                 else ""
                             )
+                            # Cap + compress over-cap blobs so a big scan result
+                            # isn't re-sent verbatim on every later turn (the ITPM
+                            # fix). The compressed string is what holds the
+                            # transcript flat AND what the console shows; the full
+                            # blob lives in results/<task_id>/ + events.jsonl.
+                            result_content = await ingest_tool_output(
+                                client,
+                                task_id,
+                                block.id,
+                                block.name,
+                                result_content,
+                                results_dir=RESULTS_DIR,
+                            )
                         except Exception as tool_exc:
                             result_content = f"Tool error: {tool_exc}"
                             is_error = True
@@ -622,10 +691,12 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                                 ]
                         else:
                             messages.append({"role": "user", "content": prompt})
-                        resp = await client.messages.create(
+                        resp = await _create_with_backoff(
+                            client,
+                            emit,
                             model="claude-sonnet-4-6",
                             max_tokens=1024,
-                            system=_build_system_prompt(brain_enabled),
+                            system=_system_blocks(brain_enabled),
                             messages=messages,
                         )
                         text = "".join(
