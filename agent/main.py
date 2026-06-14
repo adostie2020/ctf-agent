@@ -18,6 +18,7 @@ from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel
 
 from compression import ingest_tool_output
+from persistence import BrainPersistence
 from verification import select_verifier
 
 app = FastAPI(title="CTF Red-Team Agent")
@@ -95,6 +96,30 @@ BUILTIN_TOOLS = [
                 },
             },
             "required": ["title", "severity", "detail"],
+        },
+    },
+    {
+        "name": "report_blocker",
+        "description": (
+            "Declare an operational blocker that is wasting your turns — the target "
+            "rate-limiting you, timing out, refusing connections, or a WAF blocking "
+            "requests. The harness persists it so future runs recall the wall instead "
+            "of re-hitting it. Use this for environmental obstacles, NOT for your own "
+            "bad tool arguments."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "symptom": {
+                    "type": "string",
+                    "description": "Short symptom label, e.g. 'rate-limited', 'connection timeout'.",
+                },
+                "detail": {
+                    "type": "string",
+                    "description": "What triggered it and any workaround you found.",
+                },
+            },
+            "required": ["symptom"],
         },
     },
 ]
@@ -261,18 +286,20 @@ def _build_system_prompt(brain_enabled: bool) -> str:
     if not brain_enabled:
         return base
     return base + (
-        "\n\nYou also have a persistent-memory 'brain' (tools r, s, ss, f, and "
-        f"others) scoped to namespace '{BRAIN_NAMESPACE}'. Use it to carry "
-        "knowledge across tasks:\n"
-        "- BEFORE scanning, call r(query=...) to recall what you already know "
-        "about this target, its endpoints, and past findings — don't re-discover "
-        "what brain already holds.\n"
-        "- When you confirm a vulnerability or capture a flag, call "
-        "s(target=\"episodic\", data={episode_id, text}) to store it.\n"
+        "\n\nYou also have a persistent-memory 'brain' scoped to namespace "
+        f"'{BRAIN_NAMESPACE}'. The HARNESS automatically saves your verified "
+        "findings, any operational blockers, and a run summary — so you do NOT need "
+        "to call s(...) or ss(...) yourself. Your job with brain is to READ and give "
+        "FEEDBACK:\n"
+        "- BEFORE scanning, call r(query=...) to recall what you already know about "
+        "this target — its endpoints, past findings, and KNOWN BLOCKERS (also recall "
+        "with mode=\"discover\" to catch the global 'errors' namespace) — so you skip "
+        "walls and don't re-discover what brain already holds.\n"
         "- After a recalled approach works or fails, close the loop with "
         "f(episode_id, outcome).\n"
-        "- At the end of the task, call ss(action=\"save\", key_decisions=[...]) "
-        "to record what you learned."
+        "- If the target rate-limits you, times out, or otherwise blocks you and "
+        "you're burning turns on it, call report_blocker(symptom, detail) so the wall "
+        "is remembered."
     )
 
 
@@ -429,7 +456,7 @@ async def _catalog_text(verifier) -> str:
 
 
 async def _handle_report_finding(
-    task_id: str, target_url: str, verifier, args: dict, emit
+    task_id: str, target_url: str, verifier, args: dict, emit, persist
 ) -> str:
     """Build, verify, emit, and persist a reported finding. Returns the verdict text."""
     finding = {
@@ -449,6 +476,10 @@ async def _handle_report_finding(
     await emit(finding)
     tasks[task_id].setdefault("findings", []).append(finding)
     _persist_finding(task_id, finding)
+    # Harness-driven brain write: persist VERIFIED findings to brain (no-op when
+    # brain is disabled or the verdict isn't verified). Deterministic — the model
+    # is no longer asked to do this.
+    await persist.store_finding(finding, finding["verification"])
 
     v = finding["verification"]
     parts = [f"Finding recorded (id {finding['id']}). Verdict: {v['status'].upper()}."]
@@ -495,6 +526,7 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
             # --- Brain memory MCP (streamable HTTP, optional) ---
             brain_token = await _get_brain_token()
             brain_enabled = False
+            brain_session = None
             if brain_token:
                 try:
                     b_read, b_write, _ = await stack.enter_async_context(
@@ -513,7 +545,17 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                     all_tools += list(brain_response.tools)
                     brain_enabled = True
                 except Exception as brain_exc:
+                    brain_session = None
                     await emit_system(f"Brain unavailable, continuing tools-only: {brain_exc}")
+
+            # Harness-driven brain writer. Performs the s/ss persistence the model is
+            # no longer asked to do; no-ops entirely when brain_session is None.
+            persist = BrainPersistence(
+                brain_session, emit,
+                namespace=BRAIN_NAMESPACE, task_id=task_id,
+                target_url=target_url, goal=goal,
+            )
+            await persist.session_start()
 
             anthropic_tools = [
                 {
@@ -606,7 +648,17 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                         try:
                             if block.name == "report_finding":
                                 result_content = await _handle_report_finding(
-                                    task_id, target_url, verifier, block.input, emit
+                                    task_id, target_url, verifier, block.input, emit, persist
+                                )
+                            elif block.name == "report_blocker":
+                                # Agent-declared blocker — the catch-all the narrow
+                                # heuristic can miss. Harness persists to errors ns.
+                                await persist.store_blocker(
+                                    block.input.get("symptom") or "blocker",
+                                    block.input.get("detail") or "",
+                                )
+                                result_content = (
+                                    "Blocker recorded; future runs will recall it."
                                 )
                             else:  # list_known_vulnerabilities
                                 result_content = await _catalog_text(verifier)
@@ -649,6 +701,14 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                             "is_error": is_error,
                         }
                     )
+
+                    # Feed real target tool results through the blocker heuristic
+                    # (built-in findings tools are in-process, not target calls, so
+                    # they stay transparent to the consecutive-error streak).
+                    if block.name not in BUILTIN_TOOL_NAMES:
+                        await persist.observe_tool_result(
+                            block.name, result_content, is_error
+                        )
 
                     tool_results.append(
                         {
@@ -708,6 +768,10 @@ async def run_agent(task_id: str, target_url: str, goal: str) -> None:
                         pass  # keep last_assistant_text fallback
                 tasks[task_id]["status"] = "done"
                 tasks[task_id]["result"] = summary
+                # Run-end brain write, inside the stack so brain_session is still
+                # live. Deterministic key_decisions from the verified findings +
+                # blockers persisted during the run. No-op when brain is disabled.
+                await persist.session_save(summary)
 
     except Exception as exc:
         # Only record an error if the run didn't already reach a terminal state.
